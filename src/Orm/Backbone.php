@@ -1,169 +1,158 @@
 <?php
 namespace Irbis\Orm;
-
+use ReflectionClass;
+use Closure;
 use Irbis\Server;
-use Irbis\Controller;
-use Irbis\Traits\SingletonFactory;
+use Irbis\App\Controller;
+use Irbis\Orm\Model\Method as ModelMethod;
+use Irbis\Orm\Model\Property as ModelProperty;
+use Irbis\Common\Exceptions\OrmException;
+use Irbis\Common\Interfaces\JoinInterface;
 
 
 /**
  * Controla la estructura central del modelo cargando la definición
- * de propiedades y métodos de cada módulo registrado en el servidor, 
- * esta clase es de uso exclusivo de la clase RecordSet 
- * (se debe entender como una caja negra)
- *
- * @package 	irbis/recordset
- * @author		Jorge Luis Quico C. <jorge.quico@cavia.io>
- * @version		3.0
+ * de propiedades y métodos de cada aplicación registrada en el servidor
  */
-class Backbone {
-    use SingletonFactory;
+class Backbone
+{
+    private static array $instances = [];
 
-    public $name;
-    public $constans = [];
+    private array $properties = [];
+    private array $methods = [];
+    private array $joins = []; // Join objects para delegación de modelos
 
-    private $properties = [];
-    private $methods = [];
-    private $dbinfo;
+    private function __construct (public readonly string $name)
+    {
+        Server::instance()->walkControllers([$this, 'build']);
 
-    private function __construct (string $name) {
-        $this->name = $name;
-        $this->loadSkeleton();
-        if (count($this->properties) <= 1)
-            throw new \Exception("recordset: no se pudo importar una definición para '$name'");
+        // validar que se hayan cargado propiedades de los modelos
+        if (!$this->properties) {
+            throw new OrmException("Could not load skeleton for model '$name'");
+        }
+
+        // ordenar las propiedades por su secuencia
+        uasort($this->properties, function ($a, $b) {
+            return $a->sequence <=> $b->sequence;
+        });
     }
 
-    /**
-     * carga las definiciones del modelo de cada controlador
-     */
-    public function loadSkeleton () {
-        $self = $this;
-        $self->constans = [];
-        $self->properties = [];
-        $self->methods = [];
-
-        $self->setProperty('id', [
-            'int', 
-            'label' => 'ID', 
-            'oSQL' => 'UNIQUE AUTO_INCREMENT', 
-            'readonly' => true,
-            'store' => false,
-        ]);
-
-        Server::getInstance()
-            ->walkControllers(function ($controller) use ($self) {
-                $skeleton = "models".DIRECTORY_SEPARATOR."{$self->name}.php";
-                $skeleton = $controller->namespace('dir').$skeleton;
-                if (file_exists($skeleton)) {
-                    if ($skeleton = include $skeleton) {
-                        foreach ($skeleton as $key => $value)
-                            $self->setMember($key, $value);
-                    }
-                }
-            });
+    public static function instance (string $name)
+    {
+        if (!isset(self::$instances[$name])) {
+            self::$instances[$name] = new self($name);
+        }
+        return self::$instances[$name];
     }
 
-    /**
-     * Determina el tipo de miembro y lo asigna al backbone
-     */
-    public function setMember ($key, $value = null) {
-        if ($key == '@extend') {
-            $this->constans[$key] = $value;
-            $this->setMember(self::getInstance($value));
-        } elseif ($key instanceof self) {
-            foreach ($key->getProperties() as $k => $m)
-                $this->properties[$k] = $m;
-            foreach ($key->getMethods() as $k => $m)
-                $this->methods[$k] = $m;
-        } elseif (is_callable($value)) {
-            $this->setMethod($key, $value);
-        } elseif (!str_starts_with($key, '@')) {
-            $this->setProperty($key, $value);
-        } else {
-            $this->constans[$key] = $value;
+    // Se ejecuta por cada modelo de cada controlador registrado en el servidor
+    public function build (Controller $controller): void
+    {
+        // buscar una clase declarada con el nombre del modelo dentro del controlador
+        $skeleton = $controller->directory->namespace('php')."Models\\{$this->name}";
+
+        if (!class_exists($skeleton)) return;
+
+        // crea una reflección de la clase
+        $reflection = new ReflectionClass(new $skeleton());
+
+        // obtiene todos los datos de la clase
+        $object = $reflection->newInstance();
+        $attributes = $reflection->getAttributes();
+        $properties = $reflection->getProperties();
+        $methods = $reflection->getMethods();
+
+        foreach($attributes as $attr) { $this->setJoins($attr); }
+        foreach($properties as $prop) { $this->setProperties($prop); }
+        foreach($methods as $method) { $this->setMethods($method, $object); }
+    }
+
+    //* JOINS
+    // Permiten mantener una relación 1 a 1 con otro modelo
+    // haciendo que se comporten como uno sólo, al crear, leer o actualizar.
+
+    private function setJoins($attr): void
+    {
+        $i = $attr->newInstance();
+        if ($i instanceof JoinInterface) {
+            $this->joins[] = $i;
+            $p = $i->buildJoinProperty();
+            $this->properties[$p->name] = $p;
         }
     }
 
-    /**
-     * Establece la definición de una propiedad
-     * ó actualiza la definición de una propiedad si ya existe
-     */
-    public function setProperty ($prop_name, $prop_definition) {
-        if (!$this->hasProperty($prop_name))
-            $this->properties[$prop_name] = new Property($prop_name, $prop_definition);
-        else
-            $this->properties[$prop_name]->define($prop_definition);
+    public function getJoins(): array
+    {
+        return array_map(fn($join) => $join->buildJoinArray(), $this->joins);
     }
 
-    /**
-     * Establece un nuevo método, y si existe agrega a la pila
-     */
-    public function setMethod ($method_name, $method_callable) {
-        if (!$this->hasMethod($method_name))
-            $this->methods[$method_name] = new Method($method_name);
-        $this->methods[$method_name]->append($method_callable);
+    //* PROPERTIES
+    // Cada propiedad debe tener atributos que definan su comportamiento
+    // El primer atributo define la columna SQL y el resto son eventos personalizados
+
+    private function setProperties($prop): void
+    {
+        $attrs = $prop->getAttributes();
+        $def = array_shift($attrs);
+        $def = $def?->newInstance();
+
+        if ($def instanceof ModelProperty) {
+            $key = $prop->getName();
+            $def->applyProperty($key);
+
+            // el resto de atributos deben ser eventos
+            foreach($attrs as $ev) {
+                $def->on($ev->newInstance());
+            }
+
+            $this->properties[$key] = $def;
+        }
     }
 
-    /**
-     * Determina si el backbone tiene la propiedad solicitada
-     */
-    public function hasProperty ($key) {
-        return isset($this->properties[$key]) && 
-            $this->properties[$key] instanceof Property;
+    public function hasProperty (string $key): bool
+    {
+        return isset($this->properties[$key]);
     }
 
-    /**
-     * Determina si el backbone tiene el método solicitado
-     */
-    public function hasMethod ($key) {
-        return isset($this->methods[$key]) &&
-            $this->methods[$key] instanceof Method;
+    public function getProperty (string $key): ?ModelProperty
+    {
+        return $this->properties[$key] ?? null;
     }
 
-    /**
-     * Devuelve todas las propiedades o una propiedad específica
-     */
-    public function getProperties ($key = false) {
-        if (is_string($key))
-            return $this->cloneProperty($key);
-
-        $key = is_array($key) ? $key : array_keys($this->properties);
-        $arr = array_map(function ($prop) {
-            return $this->cloneProperty($prop);
-        }, $key);
-        return array_combine($key, $arr);
+    public function getProperties(): array
+    {
+        return $this->properties;
     }
 
-    /**
-     * Clona una propiedad específica
-     * para evitar modificaciones accidentales
-     */
-    private function cloneProperty ($key) {
-        if (isset($this->properties[$key]))
-            return clone $this->properties[$key];
-        else return null;
+    //* METHODS
+    // Los métodos se clonan para evitar que se altere el stack de closures
+    // ya que en cada ejecución el stack va bajando y se vuelve a llamar
+
+    private function setMethods($method, $object): void
+    {
+        // NOTE: se puede usar el constructor al momento de crear el modelo
+        // $method->getName() == '__construct' ó $method->isConstructor()
+
+        if (
+            $method->isPublic() && 
+            !$method->isStatic() && 
+            !$method->isConstructor()
+        ) {
+            $key = $method->getName();
+            $this->methods[$key] ??= new ModelMethod($key);
+            $this->methods[$key]->stack([$object, $key]);
+        }
     }
 
-    /**
-     * Devuelve todos los métodos o un método específico
-     */
-    public function getMethods ($key = false) {
-        if (is_string($key))
-            return $this->cloneMethod($key);
-        $key = is_array($key) ? $key : array_keys($this->methods);
-        $arr = array_map(function ($prop) {
-            return $this->cloneMethod($prop);
-        }, $key);
-        return array_combine($key, $arr);
+    public function hasMethod (string $key): bool
+    {
+        return isset($this->methods[$key]);
     }
 
-    /**
-     * Clona un método específico
-     * para evitar modificaciones accidentales
-     */
-    private function cloneMethod ($key) {
-        if (isset($this->methods[$key]))
+    public function getMethod (string $key): ?ModelMethod
+    {
+        if ($this->hasMethod($key))
             return clone $this->methods[$key];
-        else return null;
+        return null;
     }
 }

@@ -1,196 +1,152 @@
 <?php
 namespace Irbis\Orm;
-
-use Irbis\Exceptions\RecordException;
-use Irbis\Tools\Json;
+use PDO;
+use ArrayObject;
+use InvalidArgumentException;
+use Irbis\Orm\Model;
+use Irbis\Orm\Model\Property;
+use Irbis\Orm\Model\Properties\Types;
+use Irbis\Orm\Model\Properties\ManyToOne;
+use Irbis\Orm\Model\Properties\OneToMany;
+use Irbis\Orm\Model\Properties\ManyToMany;
+use Irbis\Common\Exceptions\OrmException;
+use Irbis\Common\Tools\Json;
 
 
 /**
- * @package 	irbis/recordset
- * @author		Jorge Luis Quico C. <jorge.quico@cavia.io>
- * @version		3.0
+ * Carácteristicas:
+ * - Agrupa registros de un mismo modelo
+ * - Permite realizar operaciones DML (insert, select, update, delete)
+ * - Mantiene referencia al registro padre y la propiedad que lo originó
  */
-class RecordSet extends \ArrayObject {
-    private $database;
-    private $backbone;
-    private $methods = [];
-    private $hiddens = [];
+class RecordSet extends ArrayObject
+{
+    public readonly Connector $connector;
+    public readonly Backbone $backbone;
 
-    /* -= magic methods =- */
+    // referencia al registro de donde se originó este recordset
+    public ?Record $parent_record = null;
+    public ?Property $parent_property = null;
 
-    public function __construct ($name) {
-        $this->database = Connector::getInstance();
-        $this->backbone = Backbone::getInstance($name);
+    // flags
+    private array $inserting = [];
+    private array $selecting = [];
+
+    public function __construct ($name)
+    {
+        $this->connector = Connector::instance();
+        $this->backbone = Backbone::instance($name);
     }
 
-    public function __isset ($key) {
-        if ($key == 'ids') return true;
-        if (str_starts_with($key, '@')) return true;
-        if (str_starts_with($key, '$')) return true;
-        if (str_starts_with($key, '-')) return true;
-        $has = $this->backbone->hasProperty($key);
-        if (!$has && $delegate = $this->{'@delegate'}) {
-            return true;
-        } return $has;
+    public function __toString ()
+    { 
+        return Json::encode($this->ids()); 
     }
 
-    //? ejemplos de uso:
-    // $recordset->{'@constant'};   desde el backbone
-    // $recordset->{'@name'};       nombre del modelo
-    // $recordset->ids;             [1,2,3]
-    // $recordset->prop_name;       propiedad del modelo
-    public function __get ($key) {
-        if ($key == 'ids') {
-            return array_map(function ($i) { 
-                return (int) $i->id;
-            }, (array) $this);
-        }
-
-        if (str_starts_with($key, '@')) {
-            if ($key == '@properties')
-                return $this->backbone->getProperties();
-            if ($key == '@methods')
-                return $this->backbone->getMethods();
-            if ($key == '@name')
-                return $this->backbone->name;
-            if ($key == '@backbone')
-                return $this->backbone;
-            if ($key == '@database')
-                return $this->database;
-            return $this->backbone->constans[$key] ?? null;
-        }
-
-        if (str_starts_with($key, '$')) {
-            return $this->hiddens[$key] ?? null;
-        }
-
-        return $this->backbone->getProperties($key);
+    public function __debugInfo(): array
+    {
+        return $this->debug();
     }
 
-    public function __set ($key, $value) {
-        if (str_starts_with($key, '$'))
-            $this->hiddens[$key] = $value;
-        else throw new RecordException(
-            "cant set property '$key' on recordset,
-            use update() method instead"
-        );
+    /**
+     * @api, Devuelve un arreglo con los IDs de los registros en el RecordSet
+     * Si se proporciona $subset, devuelve los IDs de ese subconjunto
+     * 
+     * @param array $subset
+     * @return array
+     */
+    public function ids(array $subset = []): array
+    {
+        $records = $subset ?: (array) $this;
+        
+        return array_map(function ($i) { 
+            return $i->id;
+        }, $records);
     }
 
-    public function __call ($key, $args) {
-        $skey = '@'.$key;
-        if (!array_key_exists($skey, $this->methods)) {
-            $method = $this->backbone->getMethods($skey);
-            if (!$this->methods[$skey] = $method) {
-                throw new RecordException("undefined method $key");
-            }
-        }
-
-        $r = $this->methods[$skey]->call($args, $this);
-        unset($this->methods[$skey]);
-        return $r;
-    }
-
-    public function __toString () { 
-        return Json::encode($this->ids); 
-    }
-
-    public function __debugInfo () : array {
-        return $this->toArray();
-    }
-
-    /* -= methods =- */
-
-    // asegura que solo se agreguen registros válidos
-    public function offsetSet($key, $value): void {
+    /**
+     * Asegura que solo se agreguen instancias de Record al RecordSet
+     * Si el Record::id ya existe en el RecordSet, se aplica reemplazo
+     * @param mixed $key
+     * @param mixed $value
+     * @throws InvalidArgumentException si $value no es una instancia de Record
+     * @return void
+     */
+    public function offsetSet($key, $value): void
+    {
         if (!$value instanceof Record) {
-            throw new \InvalidArgumentException(
+            throw new InvalidArgumentException(
                 'only Record object instances are allowed on RecordSet'
             );
         }
 
+        // busca su id dentro del recordset actual
         $id = $value->id;
-        $exists = array_search($id, $this->ids, true);
+        $exists = array_search($id, $this->ids(), true);
 
-        if ($id !== '__newid__' && $exists !== false) {
+        // si el id existe y no es un registro nuevo, se reemplaza el key
+        if ($id !== Model::NOID && $exists !== false) {
             $key = $exists;
         }
 
-        $value->recordset($this);
         parent::offsetSet($key, $value);
     }
 
-    // convierte el objeto a un arreglo
-    public function toArray (): array {
-        $debug = [];
-        if ($this->count() == 0) return $debug;
-        $debug[] = array_map(function ($i) {
-            return $i->toArray();
+    /**
+     * Devuelve un arreglo estructurado con los datos
+     * principales del conjunto
+     * @return array
+     */
+    public function debug (): array
+    {
+        $data = array_map(function ($i) {
+            return $i->debug(true);
         }, (array) $this);
-        return $debug;
+
+        $parent_record = false;
+        if ($this->parent_record) {
+            $o = $this->parent_record->debug();
+            $parent_record = "{$o['model']}({$this->parent_record->id})";
+        }
+
+        $parent_property = false;
+        if ($this->parent_property) {
+            $parent_property = "{$this->parent_property->name}({$this->parent_property->getType()->value})";
+        }
+
+        return [
+            'model' => $this->backbone->name,
+            'parent' => $parent_record,
+            'relation' => $parent_property,
+            'data' => $data
+        ];
     }
 
-    // devuelve una lista con los valores de una propiedad
-    // los campos 1n y nm, devuelven un recordset huerfano
-    public function map ($prop_name) {
-        $prop = $this->backbone->getProperties($prop_name);
-        if (!$prop)
-            throw new RecordException(
-                "property '$prop_name' undefined"
-            );
 
-        if ($prop->type == 'n1') {
-            $newset = new RecordSet($prop->target_model);
-            foreach ((array) $this as $record) {
-                $record = $record->{$prop_name};
-                $newset[] = $record;
+    /**
+     * @api, Verifica si el RecordSet contiene un registro específico
+     * @param Record $record, el registro a verificar
+     * @return bool, true si el registro está presente, false en caso contrario
+     */
+    public function contains(Record $record): bool
+    {
+        foreach ((array) $this as $r) {
+            if ($r->id != Model::NOID && $r->id == $record->id) {
+                return true;
             }
-            return $newset;
         }
-
-        if (in_array($prop->type, ['1n','nm'])) {
-            $newset = new RecordSet($prop->target_model);
-            foreach ((array) $this as $record) {
-                $records = $record->{$prop_name};
-                foreach ($records as $r) {
-                    if (!in_array($r->id, $newset->ids)) {
-                        $newset[] = $r;
-                    }
-                }
-            }
-            return $newset;
-        }
-
-        return array_map(function ($i) use ($prop_name) {
-            return $i->{$prop_name};
-        }, (array) $this);
+        return false;
     }
 
-    // quita registros del recordset según una función de filtro
-    public function flush (?callable $fn = null, $orphan = false): self {
-        $fn = $fn ?: fn() => true;
-
-        foreach ((array) $this as $k => $record) {
-            if ($fn($record, $k)) { delete($this, $k); }
-        }
-
-        if ($orphan) {
-            $this->{'$parent_record'} = null;
-            $this->{'$parent_property'} = null;
-        }
-
-        return $this;
-    }
-
-    // filtra registros del recordset según una función de filtro
-    public function filter (callable $fn, $orphan = true): RecordSet {
-        $model = $this->{'@name'};
-        $newset = new RecordSet($model);
-        $newset->{'$filtering_recordset_origin'} = $this;
-
-        if (!$orphan) {
-            $newset->{'$parent_record'} = $this->{'$parent_record'};
-            $newset->{'$parent_property'} = $this->{'$parent_property'};
-        }
+    /**
+     * @api, Filtra los registros del RecordSet según una función de callback
+     * @param callable $fn, función que recibe ($record, $key) y devuelve true si se debe incluir
+     * @return RecordSet, nuevo RecordSet con los registros que cumplen la condición
+     */
+    public function filter (callable $fn): RecordSet
+    {
+        // el nuevo recordset no tiene relacion con este, se pierde el parent
+        $newset = new RecordSet($this->backbone->name);
 
         foreach ((array) $this as $k => $record) {
             if ($fn($record, $k)) { $newset[] = $record; }
@@ -198,266 +154,163 @@ class RecordSet extends \ArrayObject {
         return $newset;
     }
 
-    /* -= exec db query methods =- */
-
-    // ejecuta una sentencia preparada con parámetros
-    public function statement (string $query, array $params = []) {
-        // ejecuta sentencia preparada con parámetros
-        if (!$query) return false;
-        $stmt = $this->database->prepare($query);
-        $stmt->execute($params);
-        return $stmt;
+    /**
+     * Crea un nuevo registro y lo agrega al conjunto
+     * Si $prepare_data=true, prepara datos para su almacenamiento, agrega valores por defecto
+     * Si $prepare_data=false, establece datos en crudo, para lectura
+     * 
+     * @param array $data, datos establecer en el nuevo registro
+     * @param bool $prepare_data, true para preparar su almacenamiento
+     * @return Record, el nuevo registro creado
+     */
+    public function newRecord(array $data = [], bool $prepare_data = true): Record
+    {
+        $record = new Record($this);
+        if ($prepare_data) {
+            $record->__setOrDefault($data);
+        } else {
+            $record->__setRawValues($data);
+        }
+        $this[] = $record;
+        return $record;
     }
 
-    // ejecuta una o más consultas sql
-    public function query ($query) {
-        // ejecuta una consulta simple o múltiple
-        if (!$query) return false;
-        $query = (array) $query;
-        foreach ($query as $q)
-            if ($q && is_string($q)) $this->database->exec($q);
+    /**
+     * @api, Elimina un registro del RecordSet
+     * @param Record $record, el registro a eliminar
+     * @return void
+     */
+    public function unset(Record $record): void
+    {
+        foreach ($this as $key => $item) {
+            if ($item->id === $record->id) {
+                unset($this[$key]);
+                break;
+            }
+        }
+    }
+    
+    /**
+     * Indica si este conjunto pertenece a una relación ManyToMany
+     * @return bool, true si es ManyToMany, false en caso contrario
+     */
+    public function isManyToMany(): bool
+    {
+        return $this->parent_record && $this->parent_property instanceof ManyToMany;
     }
 
-    // verifica la existencia de registros según una consulta
-    public function exists (string $query) {
-        // este método recibe consultas que implementan count(*)
-        if (!$query) return false;
-        $stmt = $this->database->query($query);
-        $row = $stmt->fetch(\PDO::FETCH_NUM);
-        return (bool) $row[0];
+    /**
+     * Indica si este conjunto pertenece a una relación OneToMany
+     * @return bool, true si es OneToMany, false en caso contrario
+     */
+    public function isOneToMany(): bool
+    {
+        return $this->parent_record && $this->parent_property instanceof OneToMany;
     }
 
-    /* -= dml methods =- */
+    /**
+     * Recibe arreglos de datos para crear nuevos registros y añadirlos al conjunto
+     * Los nuevos registros tambien se agregar a un subconjunto bandera $inserting
+     * Al establecer un valor de un record, este queda preparado para su almacenamiento
+     *   $record->name = 'Jhon';
+     * 
+     * @internal $inserting = subconjunto bandera de nuevos registros
+     * @param array $inserts, [[$data], [$data], ...]
+     * @return array, conjunto nuevo de registros
+     */
+    public function prepareInsert(array $inserts): array
+    {
+        $prepared = [];
 
-    // inserta uno o más registros en la base de datos
-    public function insert (...$inserts) {
-        $this->{'$inserting'} = true;
+        foreach ($inserts as $insert) {
+            $prepared[] = $this->newRecord($insert);
+        }
 
-        $fields = []; // campos a insertar
-        $to_insert = []; // valores a insertar en db
-        $parent = $this->{'$parent_record'}; // padre
-        $property = $this->{'$parent_property'}; // propiedad del padre
-        $children = []; // almacena los modelos relacionados
-        $props = $this->{'@properties'}; // propiedades del modelo
-        $table = $this->{'@name'}; // nombre de la tabla
-        $x = $this->count(); // el índice para agregar a la pila
+        return $this->inserting = $prepared;
+    }
+
+    /**
+     * Ejecuta un insert de los registros preparados en bd
+     * Si no se proporciona un subconjunto utiliza el subconjunto $inserting
+     * Si el conjunto es OneToMany, añade la relación con su padre
+     * Asigna los ids generados a los registros insertados
+     * 
+     * @param array $prepared, subconjunto preparado para inserción
+     * @return void
+     */
+    public function executeInsert(array $prepared = []): void
+    {
+        $prepared = $prepared ?: $this->inserting;
+
+        if (!$prepared) return;
+
+        $builder = $this->connector->builder;
+        $to_insert = array_map(fn($record) => $record->__getPrepared(), $prepared);
+
+        if ($this->isOneToMany()) {
+            // actualizar los fks relación 1-n
+            $prop = $this->parent_property;
+            foreach ($to_insert as $i => $item) {
+                $to_insert[$i][$prop->target_property] = $this->parent_record->id;
+                $prepared[$i]->__setRawValue($prop->target_property, $this->parent_record);
+            }
+        }
+
+        $to_insert = array_filter($to_insert);
+        if (!$to_insert) return;
+
+        [$insert_query, $insert_params] = $builder->insertQuery(
+            table: $this->backbone->name,
+            fields: array_keys($to_insert[0] ?? []),
+            values: array_map(fn($i) => array_values($i), $to_insert),
+            statement: true
+        );
         
-        $this->{'$index_before_insert'} = $x;
+        $stmt = $this->connector->prepare($insert_query);
+        $stmt->execute($insert_params);
 
-        foreach ($inserts as $i => $insert) {
-            if ($parent and $property->type == '1n') {
-                // se fuerza la relación con el padre, si el padre aún no
-                // ha sido insertado, se agrega un marcador '__newid__'
-                $key = $property->target_property;
-                $insert[$key] = $parent;
-            }
+        $inserted_ids = $builder->insertedIds(
+            $this->connector->lastInsertId(), 
+            count($to_insert)
+        );
 
-            if ($delegate = $this->{'@delegate'}) {
-                // de existir un delegado, se inserta primero
-                if (!array_key_exists($delegate, $insert)) {
-                    $prop = $this->{$delegate};
-
-                    $insert[$delegate] = Record::add(
-                        $prop->target_model,
-                        $insert
-                    );
-                }
-            }
-
-            $this[$x] = $record = new Record([]);
-            
-            foreach ($props as $prop) {
-                $key = $prop->name;
-
-                // asegura valores por defecto, y relaciones
-                $insert[$key] = $insert[$key] ?? null;
-                $insert[$key] = $prop->ensureValue($insert[$key], $record);
-                
-                $record->raw($key, $insert[$key]);
-
-                // si tiene hijos, se guardan en un arreglo para su post procesamiento
-                $has_children = in_array($prop->type, ['1n','nm']);
-                $has_children = $has_children && $insert[$key] && $insert[$key]->count();
-                if ($has_children) $children[] = $insert[$key];
-            }
-
-            foreach ($props as $prop) {
-                $key = $prop->name;
-
-                if (!$prop->store) continue;
-                if (!$i) $fields[] = $prop; // para un $i == 0
-
-                // asegura el valor y su tipo de dato a insertar en db
-                // y si es que tiene configurado, su valor computado 'store'
-                $to_insert[$x][] = $prop->ensureStoredValue($insert[$key], $record);
-            }
-            $x++;
-        }
-
-        $this->{'$index_after_insert'} = $x-1;
-
-        [$query, $params] = Connector::statementInsert([
-            'table' => $this->{'@name'},
-            'properties' => $fields, 
-            'values' => $to_insert
-        ]);
-        
-        if ($parent && $parent->{'$inserting'}) {
-            $this->{'$save_insert_query'} = $query;
-            $this->{'$save_insert_params'} = $params;
-            $this->{'$save_insert_children'} = $children;
-        } else $this->__insert($query, $params, $children);
-        
-        $this->{'$inserting'} = false;
-        return $this;
-    }
-
-    // realiza la inserción de registros en la base de datos
-    public function __insert ($query = false, $params = false, $children = []) {
-        $query = $query ?: $this->{'$save_insert_query'};
-        $params = $params ?: $this->{'$save_insert_params'};
-        $children = $children ?: $this->{'$save_insert_children'};
-        $parent = $this->{'$parent_record'};
-        $property = $this->{'$parent_property'};
-        $inserted_ids = [];
-
-        // el marcador '__newid__' colocalo al inicio
-        // es reemplazado por el id del padre insertado
-        if ($parent) {
-            $params = array_map(function ($i) use ($parent) {
-                return $i === '__newid__' ? $parent->id : $i;
-            }, $params);
-        }
-
-        $this->statement($query, $params);
-
-        // calcular y rellenar los ids insertados
-        $ids = Connector::calcInsertedIds([
-            'current' => $this->database->lastInsertId(),
-            'first' => $this->{'$index_before_insert'},
-            'last' => $this->{'$index_after_insert'}
-        ]);
-        foreach ($ids as $i => $new_id) {
-            $this[$i]->raw('id', $new_id);
-            $inserted_ids[] = $new_id;
-        }
-
-        // con el padre insertado, procesa los hijos
-        if ($children) {
-            foreach ($children as $child) {
-                if ($child->{'$save_insert_query'})
-                    $child->__insert();
-                if ($child->{'$save_select_ids'})
-                    $child->__select();
-            }
-        }
-
-        // procesados lo hijos, actualiza relaciones nm
-        if ($parent && $property->type == 'nm') {
-            $this->query(Connector::queryInsertNm([
-                'property' => $property, 
-                'n_record' => $parent, 
-                'm_set' => $inserted_ids
-            ]));
-        }
-
-        // si la inserción es precedida de una actualización
-        // e: $record->update([ 'nm_prop' => [ [], [] ] ]);
-        // este ejemplo inicia como una actualización
-        // pero los elementos de 'nm_prop' son inserciones
-        if ($parent && $parent->{'$updating'}) {
-            $this->{'$last_inserted_ids'} = $inserted_ids;
-            $this->__clearRelation($inserted_ids, 'insert');
-        }
-
-        // limpia variables de inserción
-        $this->{'$index_before_insert'} = null;
-        $this->{'$index_after_insert'} = null;
-        $this->{'$save_insert_query'} = null;
-        $this->{'$save_insert_params'} = null;
-        $this->{'$save_insert_children'} = null;
-    }
-
-    // elimina relaciones 1n y nm no incluidas en el arreglo de ids
-    public function __clearRelation($exclude_ids, $mode='') {
-        $parent = $this->{'$parent_record'};
-        $property = $this->{'$parent_property'};
-        $table = $this->{'@name'};
-        $last_ids = [];
-
-        if ($mode == 'insert') {
-            $last_ids = $this->{'$last_selected_ids'} ?? [];
-            $exclude_ids = array_merge($exclude_ids, $last_ids);
-            $this->{'$last_selected_ids'} = null;
-        }
-
-        if ($mode == 'select') {
-            $last_ids = $this->{'$last_inserted_ids'} ?? [];
-            $exclude_ids = array_merge($exclude_ids, $last_ids);
-            $this->{'$last_inserted_ids'} = null;
-        }
-
-        if ($property->type == '1n') {
-            // intentar dejar huerfanos los registros
-            $query = Connector::queryOrphan1n([
-                'table' => $table,
-                'property' => $property, 
-                'parent_id' => $parent, 
-                'exclude_ids' => $exclude_ids
-            ]);
-            try { $this->query($query); }
-            catch (\PDOException $e) {
-                // si no se logra dejar huerfanos
-                // se procede a eliminar la relación
-                $query = Connector::queryClear1n([
-                    'table' => $table,
-                    'property' => $property, 
-                    'parent_id' => $parent, 
-                    'exclude_ids' => $exclude_ids
-                ]);
-                $this->query($query);
-            }
-        }
-
-        if ($property->type == 'nm') {
-            $this->query(Connector::queryClearNm([
-                'property' => $property,
-                'parent_id' => $parent,
-                'exclude_ids' => $exclude_ids
-            ]));
+        // TODO: puede que, count($inserted_ids) sea distinto a count($prepared)
+        // eso porque, se hace un filtro de $to_insert para quitar las inserciones vacias
+        foreach($prepared as $i => $record) {
+            $record->__setRawValue('id', $inserted_ids[$i]);
         }
     }
 
-    // captura registro de la base de datos y lo carga en el recordset
-    public function select ($where = null, $order = [], $limit = []) {
-        $parent = $this->{'$parent_record'};
-        $property = $this->{'$parent_property'};
-        $table = $this->{'@name'};
-        $selected_ids = [];
-
-        // esto evita relacionar todos los elementos a un padre
-        // e: $record->1n_prop->select();
-        // esta acción ataría todos los registros 1n_prop al padre
-        if ($parent && !$where)
-            throw new RecordException(
-                "cannot perform select() on related recordset
-                without where condition"
-            );
-        
-        // si el id == '__newid__', se agrega un registro vacio
-        if ($where === '__newid__') {
-            $this[] = new Record([]);
-            return $this;
+    /**
+     * "Ya insertados los registros"
+     * Ejecuta el guardado de los conjuntos hijos de cada registro insertado
+     * Limpia los datos preparados de cada registro insertado
+     * 
+     * @internal $inserting = [] 
+     * @return void
+     */
+    public function clearInsert(): void
+    {
+        foreach ($this->inserting as $record) {
+            $record->__saveChildSets();
+            $record->__clearPrepared();
         }
+        $this->inserting = [];
+    }
 
-        if ($where instanceof Record) {
-            $where = $where->id;
-        }
-        
-        // mapea condiciones cortas, ejemplos:
-        // $rs->select(1) => ['id:=' => 1]
-        // $rs->select('juan') => ['name:=' => 'juan']
-        // $rs->select([1,2,3]) => ['id:in' => [1,2,3]]
+    /**
+     * Mapea condiciones especiales para filtrado de registros
+     * Si se le pasa un arreglo asociativo, lo devuelve tal cual
+     * Sólo hace conversión bajo ciertos tipo de datos
+     * 
+     * Casos:
+     * if @param numeric $where, => ['id:=' => 1] |
+     * if @param string $where, => ['name:=' => 'juan']
+     * if @param array $where, => ['id:in' => [1,2,3]]
+     * @return array, una condición asegurada como arreglo asociativo
+     */
+    public function prepareWhere(mixed $where = null): array
+    {
         if ($where !== null && !is_array($where))
             if (is_numeric($where))
                 $where = ['id:=' => intval($where)]; 
@@ -466,281 +319,316 @@ class RecordSet extends \ArrayObject {
         elseif ($where !== null && !is_assoc($where))
             $where = ['id:in' => $where];
 
-        [$query, $params] = Connector::statementSelect([
-            'table' => $table,
-            'where' => $where, 
-            'order' => $order, 
-            'offset' => $limit
+        return $where ?: [];
+    }
+
+    /**
+     * Devuelve el primer fetch encontrado como un arreglo asociativo
+     * Realiza una consulta SQL para un id o nombre de registro
+     * 
+     * @param string|int $id, el id o nombre del registro a buscar
+     * @return array, el primer registro encontrado como arreglo asociativo
+     */
+    public function preparedRaw(string|int $id): array
+    {
+        $where = $this->prepareWhere($id);
+        $builder = $this->connector->builder;
+
+        [$select_query, $select_params] = $builder->selectQuery(
+            table: $this->backbone->name,
+            joins: $this->backbone->getJoins(),
+            where: $where,
+            statement: true
+        );
+
+        $stmt = $this->connector->prepare($select_query);
+        $stmt->execute($select_params);
+
+        $row = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $row ? $row[0] : [];
+    }
+
+    /**
+     * Ejecuta un select para capturar de bd registros según el modelo y condición
+     * Los registros capturados se añaden al conjunto y a un subconjunto $selecting
+     *
+     * @internal $selecting = subconjunto bandera de registros capturados
+     * @param mixed $where, condición de filtrado
+     * @param string|array $order, orden de los resultados, ['col desc', 'otra'] o 'col desc, otra'
+     * @param int|null $limit, límite de registros a obtener
+     * @param int|null $offset, desplazamiento para la paginación
+     * @return void
+     */
+    public function prepareSelect(mixed $where = null, $order = '', $limit = null, $offset = null): void
+    {
+        // esto evita relacionar todos los elementos a un padre
+        // e: $record->1n_prop->select();
+        // esta acción ataría todos los registros 1n_prop al padre
+        if ($this->parent_record && !$where)
+            throw new OrmException("can't perform select on related recordset without where condition");
+
+        $where = $this->prepareWhere($where);
+        $prepared = [];
+        $builder = $this->connector->builder;
+
+        // acepta 'col desc, otra' o ['col desc', 'otra']
+        $order = array_filter(array_map('trim', is_string($order) ? explode(',', $order) : (array) $order));
+
+        [$select_query, $select_params] = $builder->selectQuery(
+            table: $this->backbone->name,
+            joins: $this->backbone->getJoins(),
+            where: $where,
+            order: $order,
+            limit: $limit,
+            offset: $offset,
+            statement: true
+        );
+
+        $stmt = $this->connector->prepare($select_query);
+        $stmt->execute($select_params);
+
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $prepared[] = $this->newRecord($row, false);
+        }
+
+        $this->selecting = $prepared;
+    }
+
+    /**
+     * Realiza acciones finales con el subconjunto seleccionado $selecting
+     * Si el conjunto es OneToMany, actualiza la relación con su padre
+     * 
+     * @return void
+     */
+    public function executeSelect(): void
+    {
+        $builder = $this->connector->builder;
+        $prepared = $this->selecting;
+
+        if (!$prepared) return;
+
+        if ($this->isOneToMany()) {
+            $prop = $this->parent_property;
+            $update_query = $builder->updateQuery(
+                table: $this->backbone->name,
+                set: [ $prop->target_property => $this->parent_record->id ],
+                where: [ 'id:in' => $this->ids($prepared) ]
+            );
+
+            $this->connector->exec($update_query);
+
+            foreach ($prepared as $record) {
+                $record->__setRawValue($prop->target_property, $this->parent_record);
+            }
+        }
+    }
+
+    /**
+     * Limpia el subconjunto $selecting
+     * 
+     * @internal $selecting = []
+     * @return void
+     */
+    public function clearSelect(): void
+    {
+        $this->selecting = [];
+    }
+
+    /**
+     * Elimina la relación ManyToMany entre este conjunto y su registro padre
+     * Sólo si este conjunto tiene un padre y una relación ManyToMany
+     * 
+     * @return void
+     */
+    public function executeNmDelete(): void
+    {
+        $prepared = (array) $this;
+        $builder = $this->connector->builder;
+        $parent = $this->parent_record;
+        $property = $this->parent_property;
+
+        if (!$prepared || !$this->isManyToMany()) return;
+
+        $where = $property->nmWhere($parent, $prepared);
+        
+        $query = $builder->deleteQuery(
+            table: $property->nm_table,
+            where: $where
+        );
+
+        $this->connector->exec($query);
+    }
+
+    /**
+     * Agrega la relación ManyToMany entre este conjunto y su registro padre
+     * Sólo si este conjunto tiene un padre y una relación ManyToMany
+     * 
+     * @return void
+     */
+    public function executeNmInsert(): void
+    {
+        $prepared = (array) $this;
+        $builder = $this->connector->builder;
+        $parent = $this->parent_record;
+        $property = $this->parent_property;
+
+        if (!$prepared || !$this->isManyToMany()) return;
+
+        $ids = array_map(fn($record) => $property->nmIds($parent, $record), $prepared);
+
+        $nm_query = $builder->insertQuery(
+            table: $property->nm_table,
+            fields: [$property->nm1, $property->nm2],
+            values: $ids,
+            ignore: true
+        );
+
+        $this->connector->exec($nm_query);
+    }
+
+    /**
+     * Captura registros de las relaciones ManyToMany entre este conjunto y su registro padre
+     * Sólo si este conjunto tiene un padre y una relación ManyToMany
+     * Si el padre es un registro nuevo no insertado, no se puede capturar los registros
+     * El conjunto es reiniciado antes de capturar los registros de la relación ManyToMany
+     * 
+     * @return void
+     */
+    public function executeNmSelect(): void
+    {
+        $builder = $this->connector->builder;
+        $parent = $this->parent_record;
+        $prop = $this->parent_property;
+
+        if ($parent->id === Model::NOID || !$this->isManyToMany()) return;
+
+        $joins = $this->backbone->getJoins();
+
+        array_unshift($joins, [
+            'table' => $prop->nm_table,
+            'query' => 'INNER JOIN '.str_quote($prop->nm_table)
+                .' ON '.str_dot_quote($prop->name, $prop->nm_table).' = '.str_dot_quote('{{table}}.id')
         ]);
 
-        $stmt = $this->statement($query, $params);
+        $query_nm = $builder->selectQuery(
+            table: $this->backbone->name,
+            joins: $joins,
+            where: ["{$prop->nm_table}.{$prop->target_property}" => $parent->id]
+        );
 
-        while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
-            $this[] = new Record($row);
-            $selected_ids[] = (int) $row['id'];
+        $stmt = $this->connector->query($query_nm);
+
+        $this->exchangeArray([]); // Limpia el conjunto
+
+        while($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $record = $this->newRecord($row, false);
         }
-        
-        if ($parent && $parent->{'$inserting'})
-            $this->{'$save_select_ids'} = $selected_ids;
-        else $this->__select($selected_ids);
+    }
+
+    /**
+     * @api, crea nuevos registros en bd y los añade al conjunto
+     * funciona sobre conjuntos vacios o con elementos
+     * 
+     * $set = new RecordSet('Model');
+     * $set->insert(['field' => 'value'], ['field' => 'value']);
+     * $set->insert(['field' => 'value']); // el set tendrá 3 nuevos elementos
+     * 
+     * siendo $record un registro único y $children un conjunto relación
+     * children::insert() añade un nuevo registro y lo relaciona al padre
+     * $record->children->insert(['field' => 'value']);
+     * 
+     * @param array ...$inserts, [[$data], [$data], ...]
+     * @return self
+     */
+    public function insert(array ...$inserts): self
+    {
+        $this->prepareInsert($inserts);
+        $this->executeInsert();
+        $this->clearInsert();
+        // agrega la relación de los registros insertados
+        $this->executeNmInsert();
 
         return $this;
     }
 
-    // si la seleccion tiene un padre, procesa las relaciones
-    public function __select ($ids=[]) {
-        $parent = $this->{'$parent_record'};
-        $property = $this->{'$parent_property'};
-        $selected_ids = $ids ?: $this->{'$save_select_ids'};
-        $table = $this->{'@name'};
-        
-        // sin padre no hay relaciones a procesar
-        if (!$parent) return;
-
-        if ($property->type == '1n') {
-            $this->update([ 
-                $property->target_property => $parent->id 
-            ]);
-        }
-
-        if ($property->type == 'nm') {
-            $this->query(Connector::queryInsertNm([
-                'property' => $property, 
-                'n_record' => $parent, 
-                'm_set' => $selected_ids
-            ]));
-        }
-
-        if ($parent && $parent->{'$updating'}) {
-            $this->{'$last_selected_ids'} = $selected_ids;
-            $this->__clearRelation($selected_ids, 'select');
-        }
-
-        $this->{'$save_select_ids'} = false;
-    }
-
-    // prepara e inicia el proceso de actualizacion en la base de datos
-    public function update ($update, ?Record $record = null) {
-        $records = $record ? [$record] : (array) $this;
-        if (!$update || !count($records)) return $this;
-
-        $props = $this->{'@properties'};
-        $this->{'$updating'} = true;
-
-        if ($delegate = $this->{'@delegate'}) {
-            if ($record) {
-                $record->{$delegate}->update($update);
-            } else {
-                // de existir un delegado, se actualizan primero
-                $map = $this->map($delegate);
-                $map->update($update);
-            }
-        }
-
-        foreach ($records as $r) {
-            foreach ($props as $prop) {
-                $key = $prop->name;
-                if (!array_key_exists($key, $update)) continue;
-
-                // asegura valores por defecto, y relaciones
-                $value = $prop->ensureValue($update[$key], $r);
-                $r->raw($key, $value);
-            }
-        }
-
-        // si alguna propiedad es computada existe la 
-        // posibilidad que los valores varien en cada registro
-        $has_computed = array_any($props, function ($prop) use ($update) {
-            return array_key_exists($prop->name, $update) && 
-                is_string($prop->store);
-        });
- 
-        if ($has_computed) {
-            // actualiza cada registro individualmente
-            foreach ($records as $r) {
-                $this->__update(array_keys($update), [$r], $props);
-            }
-        } else {
-            // actualiza todos los registros en una sola sentencia
-            $this->__update(array_keys($update), $records, $props);
-        }
-
-        $this->{'$updating'} = false;
+    /**
+     * @api, captura registros de bd y los añade al conjunto
+     * 
+     * $set = new RecordSet('Model');
+     * $set->select(1); // captura con id=1
+     * $set->select('juan'); // captura con name='juan'
+     * $set->select(['field' => 'value']); // captura con field='value'
+     * 
+     * El conjunto termina con 3 registros, si existen en bd
+     * 
+     * siendo $record un registro único y $children un conjunto relación
+     * children::select() captura un registro y lo relaciona al padre
+     * $record->children->select(['field' => 'value']);
+     * 
+     * @param mix $where, condición de selección
+     * @param string $order, orden de los resultados
+     * @param int|null $limit, límite de resultados
+     * @param int|null $offset, desplazamiento de resultados
+     * @return self
+     */
+    public function select (mixed $where = null, $order = '', $limit = null, $offset = null): self
+    {
+        $this->prepareSelect($where, $order, $limit, $offset);
+        $this->executeSelect();
+        $this->clearSelect();
+        // agrega la relación de los registros seleccionados
+        $this->executeNmInsert();
 
         return $this;
     }
 
-    // ejecuta sentencias de actualización en la base de datos
-    public function __update ($update_keys, $records, $props) {
-        $fields = [];
-        $to_update = [];
-        $table = $this->{'@name'};
+    /**
+     * @api, actualiza los registros del conjunto con los datos proporcionados
+     * cada registro se encarga de realizar su actualización SQL
+     * este metodo solo es un wrapper para todo el conjunto
+     * 
+     * @param array $data, datos a aplicar en los registros
+     * @return self
+     */
+    public function update (array $data=[], bool $preventPropagation = false): self
+    {
+        $prepared = (array) $this;
 
-        foreach ($props as $prop) {
-            $key = $prop->name;
-            if (!in_array($key, $update_keys)) continue;
-            if (!$prop->store) continue;
-
-            $fields[] = $prop;
-            $value = $records[0]->raw($key);
-            $to_update[] = $prop->ensureStoredValue($value, $records[0]);
+        if ($data) {
+            foreach ($prepared as $record) {
+                $record->fill($data);
+            }
         }
 
-        if ($fields) {
-            [$query, $params] = Connector::statementUpdate([
-                'table' => $table, 
-                'properties' => $fields, 
-                'values' => $to_update, 
-                'set_ids' => $records
-            ]);
-
-            $this->statement($query, $params);
+        foreach ($prepared as $record) {
+            $record->save();
         }
-    }
-
-    // elimina los registros capturados de base de datos
-    public function delete (?Record $record = null) {
-        $records = $record ? [$record] : (array) $this;
-        if (!count($records)) return;
-
-        $this->query(Connector::queryDelete([
-            'table' => $this->{'@name'}, 
-            'set_ids' => $records
-        ]));
-
-        // si es un filtrado, limpieza del recordset origen
-        //?NOTE: no se considera el caso de múltiples niveles de filtrado
-        if ($origin = $this->{'$filtering_recordset_origin'}) {
-            $origin->flush(fn($r) => in_array($r, $records));
-        }
-        // limpieza del recordset actual
-        $this->flush(fn($r) => in_array($r, $records));
 
         return $this;
     }
 
-    // crea o actualiza la estructura del modelo en la base de datos
-    // este método debe ser llamdo desde el statico bind()
-    public function bindModel () {
-        // TODO: revisar si este commit es correcto en este punto
-        $this->database->commit();
-        $this->backbone->loadSkeleton();
+    public function delete (bool $preventPropagation = false): self
+    {
+        $prepared = (array) $this;
         
-        self::$binded_models[] = $this->{'@name'};
-
-        $queries = [];
-        $table = $this->{'@name'};
-        $unique = $this->{'@unique'} ?: [];
-        $delegate = $this->{'@delegate'};
-        $properties = $this->backbone->getProperties();
-
-        $exists_table = Connector::existsTable(['table' => $table]);
-        $exists_table = $this->exists($exists_table);
-
-        if (!$exists_table) {
-            $props = []; $fks = [];
-
-            // definidir las columnas del modelo y relaciones
-            foreach ($properties as $prop) {
-                if (in_array($prop->type, ['1n','nm','n1'])) {
-                    self::bind($prop->target_model);
-                }
-
-                if ($prop->store) {
-                    $props[] = $prop;
-                }
-
-                if ($prop->type == 'n1') $fks[] = $prop;
-            }
-
-            // query para creacion de tabla
-            $queries[] = Connector::queryCreateTable([
-                'table' => $table,
-                'uniques' => $unique,
-                'properties' => $props,
-                'foreign_keys' => $fks
-            ]);
-        } else {
-            foreach ($properties as $property) {
-                if (!$property->store) continue;
-
-                $exists_column = Connector::existsColumnTable([
-                    'table' => $table,
-                    'property' => $property
-                ]);
-                
-                if ($this->exists($exists_column)) {
-                    $queries[] = Connector::queryAlterColumn([
-                        'table' => $table,
-                        'property' => $property
-                    ]);
-                } else {
-                    $queries[] = Connector::queryAddColumn([
-                        'table' => $table,
-                        'property' => $property
-                    ]);
-
-                    if ($property->target && $property->type == 'n1') {
-                        $queries[] = Connector::queryAddForeignKey([
-                            'table' => $table,
-                            'property' => $property
-                        ]);
-                    }
-                }
-            }
+        foreach ($prepared as $record) {
+            $record->delete();
         }
 
-        // crear tablas intermedias para relaciones nm
-        foreach ($properties as $prop) {
-            if ($prop->type == 'nm') {
-                $queries[] = Connector::queryCreateNmTable([
-                    'property' => $prop,
-                    'table' => $table
-                ]);
-            }
-        }
-
-        // genera triggers para delegados
-        if ($delegate) {
-            $delegate = $this->backbone->getProperties($delegate);
-            if ($delegate && strtoupper($delegate->ondelete) == 'CASCADE') {
-                $queries[] = Connector::queryCreateDelegateTriggers([
-                    'table' => $table,
-                    'delegate' => $delegate
-                ]);
-            }
-        }
-        
-        $this->query($queries);
+        return $this;
     }
 
-    // --== shorcouts ==--
+    public static function bind (string $model): RecordSet {
+        $rs = new self($model);
 
-    private static $binded_models = [];
-    // enlaza la estructura del modelo en la base de datos y devuelve el recordset
-    public static function bind (string $model_name): RecordSet {
-        $rs = new self($model_name);
-
-        if (!in_array($model_name, self::$binded_models)) {
-            self::$binded_models[] = $model_name;
-            $rs->bindModel();
-        }
+        $rs
+            ->connector
+            ->builder
+            ->bindModel(
+                $rs->connector, 
+                $rs->backbone
+            );
 
         return $rs;
-    }
-
-    // resetea el listado de modelos enlazados
-    public static function reset ($keys): void {
-        if (!$keys) {
-            self::$binded_models = [];
-        } else {
-            $keys = (array) $keys;
-            foreach ($keys as $k) {
-                $index = array_search($k, self::$binded_models);
-                if ($index !== false) {
-                    unset(self::$binded_models[$index]);
-                }
-            }
-        }
     }
 }
