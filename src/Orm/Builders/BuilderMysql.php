@@ -2,15 +2,14 @@
 namespace Irbis\Orm\Builders;
 
 use InvalidArgumentException;
-use PDO;
 use Irbis\Common\Exceptions\OrmException;
 use Irbis\Common\Interfaces\QueryInterface;
 use Irbis\Orm\Backbone;
 use Irbis\Orm\Connector;
-use Irbis\Orm\Record;
 use Irbis\Orm\Model\Property;
 use Irbis\Orm\Model\Enums\PropertyType as Types;
 use Irbis\Orm\Model\Properties\{Decimal, ManyToMany, ManyToOne};
+use Irbis\Orm\Types\Schema;
 
 class BuilderMysql implements QueryInterface {
     // ponytail: ilike depende del collation; los *_ci ya son insensibles a mayúsculas
@@ -33,10 +32,16 @@ class BuilderMysql implements QueryInterface {
     private const ID = 'INT UNSIGNED AUTO_INCREMENT PRIMARY KEY';
     private const REF_TYPE = 'INT UNSIGNED';
 
-    public function __construct(private PDO $pdo) {}
+    public function __construct() {}
 
     public function initQueries(): array {
+        $GLOBALS['DEFAULT_QUOTE'] = '`';
         return [];
+    }
+
+    public function attachSchemaQuery(Schema $schema): string|array
+    {
+        return '';
     }
 
     public function insertedIds(int $last_insert_id, int $insert_row_count): array {
@@ -50,18 +55,8 @@ class BuilderMysql implements QueryInterface {
 
     /* -= DML =- */
 
-    public function selectQueryNm(Record $parent, Property $relation): string {
-        $target = $this->quoteName($this->tableName($relation->target_model));
-        $nm = $this->quoteName($relation->nm_table);
-        $name = $this->quoteName($relation->name);
-        $owner = $this->quoteName($relation->target_property);
-        $id = $this->quoteName('id');
-
-        return "SELECT {$target}.* FROM {$target} INNER JOIN {$nm} ON {$nm}.{$name} = {$target}.{$id} WHERE {$nm}.{$owner} = {$parent->id};";
-    }
-
     // values: lista de filas asociativas o posicionales, en el orden de fields
-    public function insertQuery(string $table, array $fields, array $values, bool $ignore = false, bool $statement = false): string|array {
+    public function insertQuery(string $table, array $fields, array $values, bool $ignore = false, bool $statement = false, ?Schema $schema = null): string|array {
         if (!$fields) throw new InvalidArgumentException("insert sin campos");
         if (!$values) throw new InvalidArgumentException("insert sin filas");
 
@@ -74,49 +69,66 @@ class BuilderMysql implements QueryInterface {
             $tuples[] = '('.implode(', ', $this->bindAll($row, !$statement, $params)).')';
         }
 
-        $sql = 'INSERT '.($ignore ? 'IGNORE ' : '').'INTO '.$this->quoteId($this->tableName($table))
+        $sql = 'INSERT '.($ignore ? 'IGNORE ' : '').'INTO '.str_dot_quote($this->tableName($table, $schema))
             .' ('.$this->quoteList($fields).') VALUES '.implode(', ', $tuples);
         return $statement ? [$sql, $params] : $sql;
     }
 
-    public function selectQuery(string $table, array $fields = ['*'], array $where = [], ?array $order = null, ?int $limit = null, ?int $offset = null, bool $statement = false): string|array {
+    public function selectQuery(string $table, array $joins = [], array $fields = ['*'], array $where = [], ?array $order = null, ?int $limit = null, ?int $offset = null, bool $statement = false, ?Schema $schema = null): string|array {
         $params = [];
         $cols = $fields ? $this->quoteList($fields) : '*';
-        $sql = "SELECT {$cols} FROM ".$this->quoteId($this->tableName($table))
+        $from = str_dot_quote($this->tableName($table, $schema));
+        foreach ($joins as $join) {
+            if (!empty($join['fields'])) {
+                $cols .= ', '.$this->quoteList(array_map(
+                    fn($field) => $join['table'].'.'.(is_array($field) ? ($field['column'] ?? $field['name'] ?? '') : $field),
+                    $join['fields']
+                ));
+            }
+            $from .= ' '.$this->compileJoin($join, $this->tableName($table, $schema), $schema);
+        }
+        $sql = "SELECT {$cols} FROM ".$from
             .$this->buildWhere($where, !$statement, $params)
             .$this->buildOrder($order)
             .$this->buildPaging($limit, $offset);
         return $statement ? [$sql, $params] : $sql;
     }
 
-    public function updateQuery(string $table, array $set, array $where = [], bool $allow_without_where = false, bool $statement = false): string|array {
+    public function updateQuery(string $table, array $set, array $where = [], bool $allow_without_where = false, bool $statement = false, ?Schema $schema = null): string|array {
         if (!$set) throw new InvalidArgumentException("update sin valores en set");
 
         $params = [];
         $assign = [];
         foreach ($set as $field => $value)
-            $assign[] = $this->quoteId($field).' = '.$this->bind($value, !$statement, $params);
+            $assign[] = str_dot_quote($field).' = '.$this->bind($value, !$statement, $params);
 
-        $sql = 'UPDATE '.$this->quoteId($this->tableName($table)).' SET '.implode(', ', $assign)
+        $sql = 'UPDATE '.str_dot_quote($this->tableName($table, $schema)).' SET '.implode(', ', $assign)
             .$this->requireWhere($this->buildWhere($where, !$statement, $params), $allow_without_where, 'update');
         return $statement ? [$sql, $params] : $sql;
     }
 
-    public function deleteQuery(string $table, array $where = [], bool $allow_without_where = false, bool $statement = false): string|array {
+    public function deleteQuery(string $table, array $where = [], bool $allow_without_where = false, bool $statement = false, ?Schema $schema = null): string|array {
         $params = [];
-        $sql = 'DELETE FROM '.$this->quoteId($this->tableName($table))
+        $sql = 'DELETE FROM '.str_dot_quote($this->tableName($table, $schema))
             .$this->requireWhere($this->buildWhere($where, !$statement, $params), $allow_without_where, 'delete');
         return $statement ? [$sql, $params] : $sql;
     }
 
     /* -= DDL =- */
 
-    public function tableName(string $name): string {
-        return str_camel_to_snake($name);
+    private function tableName(string $name, ?Schema $schema = null): string {
+        $table = str_camel_to_snake($name);
+        return $schema ? $schema->alias.'.'.$table : $table;
     }
 
-    public function bindModel(Connector $connector, Backbone $backbone): void {
-        $properties = $backbone->getProperties(true); // true, ordena las columnas
+    public function bindModel(Connector $connector, Backbone $backbone, bool $rebuild = false, ?Schema $schema = null): void {
+        if ($rebuild) {
+            throw new \Irbis\Common\Exceptions\OrmException('Rebuild is only implemented and validated for SQLite');
+        }
+        if ($schema !== null && $schema->url !== null) {
+            throw new \Irbis\Common\Exceptions\OrmException("MySQL schema '{$schema->alias}' must not have a URL");
+        }
+        $properties = $backbone->getProperties();
         $props = []; $unqs = []; $n1s = []; $nms = [];
 
         foreach ($properties as $prop) {
@@ -137,63 +149,99 @@ class BuilderMysql implements QueryInterface {
         }
 
         foreach ($n1s as $n1) {
-            if (!$this->tableExists($connector, $n1->target)) {
+            if (!$this->tableExists($connector, $n1->target, $schema)) {
                 throw new OrmException("model {$n1->target} still not binded");
             }
         }
 
         $model = $backbone->name;
-        $table = $this->tableName($model);
-        $table_q = $this->quoteName($table);
+        $table = $this->tableName($model, $schema);
+        if ($this->tableExists($connector, $table, $schema)) {
+            throw new OrmException("Table '".$table."' already exists; use rebuild only with SQLite");
+        }
+        $table_q = str_dot_quote($table);
         $parts = array_map(fn($col) => $this->columnDefinition($col), $props);
 
         if ($unqs) {
-            $parts[] = 'UNIQUE('.$this->quoteNames(array_map(fn($col) => $col->name, $unqs)).')';
+            $parts[] = 'UNIQUE('.implode(', ', array_map(
+                fn($col) => str_quote($col->column ?: $col->name),
+                $unqs
+            )).')';
         }
 
         if ($n1s) {
-            $fks = array_map(fn($col) => $this->foreignKeyFragment($table, $col), $n1s);
+            $fks = array_map(fn($col) => $this->foreignKeyFragment($table, $col, $schema), $n1s);
             $parts = array_merge($parts, $fks);
         }
 
         $content = implode(', ', $parts);
-        $connector->exec("CREATE TABLE IF NOT EXISTS $table_q ($content);");
+        $connector->exec("CREATE TABLE $table_q ($content);");
 
         foreach ($nms as $nm) {
-            if ($this->tableExists($connector, $nm->target_model)) {
-                $connector->exec($this->bindNm($table, $nm));
+            if ($this->tableExists($connector, $nm->target_model, $schema)) {
+                $connector->exec($this->bindNm($table, $nm, $schema));
             }
         }
     }
 
-    private function tableExists(Connector $connector, string $table): bool {
-        $stmt = $connector->prepare("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table");
-        $stmt->execute([':table' => $this->tableName($table)]);
+    private function tableExists(Connector $connector, string $table, ?Schema $schema = null): bool {
+        if (str_contains($table, '.')) {
+            $table = substr($table, strrpos($table, '.') + 1);
+        }
+        $tableName = str_camel_to_snake($table);
+        if ($schema !== null) {
+            $stmt = $connector->prepare(
+                "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :table"
+            );
+            $stmt->execute([':schema' => $schema->alias, ':table' => $tableName]);
+        } else {
+            $stmt = $connector->prepare(
+                "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table"
+            );
+            $stmt->execute([':table' => $tableName]);
+        }
         return (bool) $stmt->fetchColumn();
     }
 
-    public function bindNm(string $origin, ManyToMany $relation): string {
-        $nm1 = $this->quoteName($relation->nm1);
-        $nm2 = $this->quoteName($relation->nm2);
-        $nm = $this->quoteName($relation->nm_table);
+    public function bindNm(string $origin, ManyToMany $relation, ?Schema $schema = null): string {
+        $nm1 = str_quote($relation->nm1);
+        $nm2 = str_quote($relation->nm2);
+        $nm = str_dot_quote($this->tableName($relation->nm_table, $schema));
         $tables = ($relation->nm1 == $relation->name) ?
-            [$this->tableName($relation->target_model), $this->tableName($origin)] :
-            [$this->tableName($origin), $this->tableName($relation->target_model)];
+            [$this->tableName($relation->target_model, $schema), $origin] :
+            [$origin, $this->tableName($relation->target_model, $schema)];
 
         $parts = [];
         $parts[] = "$nm1 ".self::REF_TYPE.' NOT NULL';
         $parts[] = "$nm2 ".self::REF_TYPE.' NOT NULL';
         $parts[] = "PRIMARY KEY ($nm1, $nm2)";
-        $parts[] = 'CONSTRAINT '.$this->quoteName("fk_{$relation->nm_table}_{$relation->nm1}")
-            ." FOREIGN KEY ($nm1) REFERENCES ".$this->quoteName($tables[0]).' ('.$this->quoteName('id').') ON DELETE CASCADE ON UPDATE CASCADE';
-        $parts[] = 'CONSTRAINT '.$this->quoteName("fk_{$relation->nm_table}_{$relation->nm2}")
-            ." FOREIGN KEY ($nm2) REFERENCES ".$this->quoteName($tables[1]).' ('.$this->quoteName('id').') ON DELETE CASCADE ON UPDATE CASCADE';
+        $parts[] = 'CONSTRAINT '.str_quote("fk_{$relation->nm_table}_{$relation->nm1}")
+            ." FOREIGN KEY ($nm1) REFERENCES ".str_dot_quote($tables[0]).' ('.str_quote('id').') ON DELETE CASCADE ON UPDATE CASCADE';
+        $parts[] = 'CONSTRAINT '.str_quote("fk_{$relation->nm_table}_{$relation->nm2}")
+            ." FOREIGN KEY ($nm2) REFERENCES ".str_dot_quote($tables[1]).' ('.str_quote('id').') ON DELETE CASCADE ON UPDATE CASCADE';
 
         $content = implode(', ', $parts);
         return "CREATE TABLE IF NOT EXISTS $nm ($content);";
     }
 
     /* -= construcción =- */
+
+    private function compileJoin(array $join, string $baseTable, ?Schema $schema = null): string
+    {
+        $type = in_array(strtoupper($join['type'] ?? ''), ['INNER', 'LEFT'], true)
+            ? strtoupper($join['type'])
+            : 'LEFT';
+        $table = str_dot_quote($this->tableName($join['table'], $schema));
+        $localTable = $join['local']['table'] === '{{base}}'
+            ? $baseTable
+            : $this->tableName($join['local']['table'], $schema);
+        $foreignTable = $join['foreign']['table'] === '{{base}}'
+            ? $baseTable
+            : $this->tableName($join['foreign']['table'], $schema);
+        $left = str_dot_quote($join['local']['column'], $localTable);
+        $right = str_dot_quote($join['foreign']['column'], $foreignTable);
+        return "{$type} JOIN {$table} ON {$left} = {$right}";
+    }
 
     private function buildWhere(array $where, bool $inline, array &$params): string {
         $sql = $this->compileWhere($where, $inline, $params);
@@ -218,7 +266,7 @@ class BuilderMysql implements QueryInterface {
             $dir = strtoupper($tokens[1] ?? 'ASC');
             if (!in_array($dir, ['ASC', 'DESC'], true))
                 throw new InvalidArgumentException("Dirección inválida en orderby: '{$dir}'");
-            $parts[] = $this->quoteId($tokens[0]).' '.$dir;
+            $parts[] = str_dot_quote($tokens[0]).' '.$dir;
         }
         return ' ORDER BY '.implode(', ', $parts);
     }
@@ -262,7 +310,7 @@ class BuilderMysql implements QueryInterface {
 
     private function compileCondition(string $key, mixed $value, bool $inline, array &$params): string {
         [$field, $op] = array_pad(explode(':', $key, 2), 2, '');
-        $col = $this->quoteId($field);
+        $col = str_dot_quote($field);
         $op = strtolower(trim($op)) ?: '=';
 
         // null no se compara con "= NULL", se traduce a IS NULL
@@ -293,11 +341,11 @@ class BuilderMysql implements QueryInterface {
     private function columnDefinition(Property $column): string {
         $name = $column->column ?: $column->name;
         // ':ID' es el token de Model::id; el builder aporta la definición completa
-        if ($column->oSQL === ':ID') return $this->quoteName($name).' '.self::ID;
+        if ($column->oSQL === ':ID') return str_quote($name).' '.self::ID;
         if ($name === '' || $name === 'id')
             throw new InvalidArgumentException("Nombre de columna inválido o reservado: '{$name}'");
 
-        $sql = $this->quoteName($name).' '.$this->sqlType($column);
+        $sql = str_quote($name).' '.$this->sqlType($column);
         if ($column->required) $sql .= ' NOT NULL';
         // TODO: no se está validando el valor de oSQL
         if ($column->oSQL) $sql .= ' '.$column->oSQL;
@@ -325,11 +373,12 @@ class BuilderMysql implements QueryInterface {
     }
 
     // ponytail: el nombre fk_{tabla}_{columna} no se trunca; MySQL rechaza identificadores de más de 64 caracteres
-    private function foreignKeyFragment(string $table, ManyToOne $column): string {
-        $name = $column->name;
-        $target = $this->tableName($column->target ?? '');
-        return 'CONSTRAINT '.$this->quoteName("fk_{$table}_{$name}")
-            .' FOREIGN KEY ('.$this->quoteName($name).') REFERENCES '.$this->quoteName($target).' ('.$this->quoteName('id').')'
+    private function foreignKeyFragment(string $table, ManyToOne $column, ?Schema $schema = null): string {
+        $name = $column->column ?: $column->name;
+        $target = $this->tableName($column->target ?? '', $schema);
+        $tableBase = str_contains($table, '.') ? substr($table, strrpos($table, '.') + 1) : $table;
+        return 'CONSTRAINT '.str_quote("fk_{$tableBase}_{$name}")
+            .' FOREIGN KEY ('.str_quote($name).') REFERENCES '.str_dot_quote($target).' ('.str_quote('id').')'
             .' ON DELETE '.$this->action($column->ondelete).' ON UPDATE '.$this->action($column->onupdate);
     }
 
@@ -363,29 +412,12 @@ class BuilderMysql implements QueryInterface {
         if (is_bool($value)) return $value ? '1' : '0';
         if (is_int($value)) return (string) $value;
         if (is_float($value) && is_finite($value)) return var_export($value, true);
-        if (is_string($value) && !str_contains($value, "\0")) return $this->pdo->quote($value);
+        if (is_string($value) && !str_contains($value, "\0")) return Connector::instance()->quote($value);
         throw new InvalidArgumentException("Valor no representable como literal SQL");
     }
 
-    // DML: `tabla`.`campo`; '*' sin comillas
-    private function quoteId(string $name): string {
-        return implode('.', array_map(
-            fn($part) => $part === '*' ? '*' : $this->quoteName($part),
-            explode('.', $name)
-        ));
-    }
-
     private function quoteList(array $names): string {
-        return implode(', ', array_map(fn($name) => $this->quoteId($name), $names));
-    }
-
-    // DDL: un identificador completo, sin separar por puntos
-    private function quoteName(string $name): string {
-        return '`'.str_replace('`', '``', $name).'`';
-    }
-
-    private function quoteNames(array $names): string {
-        return implode(', ', array_map(fn($name) => $this->quoteName($name), $names));
+        return implode(', ', array_map(fn($name) => str_dot_quote($name), $names));
     }
 
     // fila asociativa -> posicional en el orden de los campos

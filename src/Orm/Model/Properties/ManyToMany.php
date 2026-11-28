@@ -62,7 +62,7 @@ class ManyToMany extends Property
         if ($value && !$value instanceof RecordSet) {
             // $value = si se almacena, debería ser un arreglo de ids
             if (is_string($value)) $value = Json::decode($value);
-            $rs = new RecordSet($this->target_model);
+            $rs = new RecordSet($this->target_model, $record->getSchema() ?: false);
             $rs->parent_record = $record;
             $rs->parent_property = $this;
             $rs->select($value);
@@ -71,7 +71,7 @@ class ManyToMany extends Property
         }
 
         if (!$value) {
-            $value = new RecordSet($this->target_model);
+            $value = new RecordSet($this->target_model, $record->getSchema() ?: false);
             $value->parent_record = $record;
             $value->parent_property = $this;
             $value->executeNmSelect();
@@ -90,7 +90,7 @@ class ManyToMany extends Property
             return $value;
         }
 
-        $rs = new RecordSet($this->target_model);
+        $rs = new RecordSet($this->target_model, $record->getSchema() ?: false);
         $rs->parent_record = $record;
         $rs->parent_property = $this;
 

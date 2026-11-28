@@ -1,4 +1,5 @@
 [← Atrás](../README.md)
+[Índice del framework](../../../README.md) | [Irbis\Http](../README.md) | [Response](../README.md#class-response)
 
 # Irbis\Http\Emitters<!-- omit in toc -->
 
@@ -8,6 +9,7 @@ Clases Built-in para gestión de la respuesta.
 
 - [Introducción](#introducción)
 - [class BaseEmitter implements EmitterInterface](#class-baseemitter-implements-emitterinterface)
+- [class ErrorEmitter implements EmitterInterface](#class-erroremitter-implements-emitterinterface)
 - [class DownloadEmitter implements EmitterInterface](#class-downloademitter-implements-emitterinterface)
 - [class StreamEmitter implements EmitterInterface](#class-streamemitter-implements-emitterinterface)
 
@@ -15,7 +17,14 @@ Clases Built-in para gestión de la respuesta.
 
 # Introducción
 
+**Separación de responsabilidades**
+- `BaseEmitter` es el fallback neutral del framework. Entrega JSON/texto, incluye archivos `.html` con `extract()` o entrega archivos no HTML.
+- La aplicación principal decide qué emisor específico configura y qué plantillas existen. `IrbisApps/Base` configura `TwigEmitter` como emisor de archivos y Twig registra sus propias rutas de vistas.
+- El framework no convierte por sí mismo una excepción en una página de error ni elige una plantilla de aplicación.
+
 Un emisor decide cómo se entrega una `Response` al cliente. Tiene tres etapas: `assert` (define cabeceras y estado), `emit` (escribe el cuerpo) y, opcionalmente, `template` para plantillas.
+
+Una respuesta creada con `Response::redirect()` se marca como terminal. `Action::emitter()` no asigna un emisor a esa respuesta y `Action::response()` la conserva sin procesarla como el siguiente retorno. El envío ocurre cuando `Server::exit()` llama a `Response::send()`; el método de redirección no llama a `die()` ni a `exit()`.
 
 Si la `Response` no tiene un emisor asignado, `Response::send()` usa `BaseEmitter`. Ese es el caso más común:
 
@@ -55,6 +64,12 @@ Emisor por defecto. Atiende respuestas de datos y de archivos.
 
 **Respuesta con error** (`error`): `assert` copia el código y las cabeceras del error; `emit` lanza la excepción.
 
+**Comportamiento confirmado:** los emisores no renderizan una página de error propia. `BaseEmitter::emit()` lanza `HttpException` para una `Response` con `error`; `ErrorEmitter::emit()` lanza la excepción previa cuando existe o el propio `HttpException`. Por ello, una 404 o 500 necesita ser capturada por un manejador externo (por ejemplo, un front controller o el manejador de excepciones del servidor). Xdebug u otro depurador puede mostrar la traza de esa excepción.
+
+Este comportamiento no significa que el framework incluya una plantilla de error ni que renderice vistas HTML automáticamente. No hay un emisor integrado confirmado que convierta `HttpException(404)` en una página genérica.
+
+`IrbisApps/Base/TwigEmitter.php` es una implementación específica de la aplicación. Selecciona Twig y sus plantillas, pero no reemplaza ni amplía el manejo de errores del framework: `emit()` continúa lanzando la excepción HTTP cuando existe un error. No es una prueba de que `BaseEmitter` gestione errores ni que el framework incluya un motor de plantillas. Cuando una aplicación no registra su emisor específico, continúa disponible el fallback neutral de `BaseEmitter`.
+
 *Ejemplo: JSON*
 ```php
 $response = new Response();
@@ -69,6 +84,17 @@ $response->data(['title' => 'Home', 'user' => $currentUser], true);
 $response->file('views/home.html');
 $response->send(); // variables $title y $user disponibles en home.html
 ```
+
+---
+
+# class ErrorEmitter implements EmitterInterface
+
+`ErrorEmitter` está previsto para respuestas que llevan `HttpException`. Su método `assert()` actualmente no cambia estado ni cabeceras; su implementación está comentada. `emit()`:
+
+- lanza la excepción previa almacenada en el `HttpException`, si existe;
+- en caso contrario lanza el mismo `HttpException`.
+
+No escribe ni incluye una vista de error. El componente que arranca la aplicación debe capturar la excepción o permitir que sea gestionada por el entorno.
 
 ---
 

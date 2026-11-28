@@ -1,4 +1,5 @@
 [← Atrás](../README.md)
+[Índice del framework](../../../README.md) | [Irbis\Common](../README.md) | [FileSystem](../FileSystem/README.md)
 
 # Irbis\Common\Tools<!-- omit in toc -->
 
@@ -250,6 +251,42 @@ str_uuid();  // 'f47ac10b-58cc-4372-a567-0e02b2c3d479'
 
 // Útil para identificadores únicos a nivel de base de datos
 ```
+
+> str_quote (string $string, string $quote = ''): string  
+> str_dot_quote (string $string, string $prefix = ''): string
+
+Los dos helpers citan identificadores SQL. `str_quote()` aplica el delimitador a un
+identificador simple; `str_dot_quote()` divide una referencia por puntos, cita cada parte y
+conserva `*` sin comillas.
+
+Si no se proporciona `$quote`, `str_quote()` usa `GLOBALS['DEFAULT_QUOTE']` y, si no existe,
+`"` como valor predeterminado. Esta variable es global al proceso y la establece `initQueries()`
+en el builder activo:
+
+| Builder | Delimitador establecido por `initQueries()` |
+|---|---|
+| [`BuilderSqlite`](../../Orm/Builders/BuilderSqlite.php) | `"` |
+| [`BuilderMysql`](../../Orm/Builders/BuilderMysql.php) | `` ` `` |
+| [`BuilderPostgresql`](../../Orm/Builders/BuilderPostgresql.php) | `"` |
+
+```php
+str_quote('users');
+str_dot_quote('users.id');
+str_dot_quote('name', 'users'); // users.name
+str_dot_quote('*', 'users');    // users.*
+```
+
+El resultado no es fijo mientras `DEFAULT_QUOTE` no haya sido configurado por el builder activo.
+Además, crear un builder con `new` no llama automáticamente a `initQueries()`. `Connector`
+llama a `initQueries()` después de resolver el builder, que es el flujo normal soportado.
+
+No mezclar builders o conexiones de distintos motores simultáneamente sin una estrategia de
+contexto que restablezca `DEFAULT_QUOTE` antes de generar SQL. La implementación confirma el
+estado global, pero no afirma soporte ejecutado ni validación runtime de MySQL/PostgreSQL.
+
+Las implementaciones internas de DML/DDL reutilizan ambos helpers para JOIN, columnas,
+restricciones UNIQUE, claves foráneas y relaciones ManyToMany. Estos helpers reemplazan la
+funcionalidad de quoting duplicada que antes podía tener una implementación por motor.
 
 ---
 

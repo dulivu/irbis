@@ -1,4 +1,5 @@
 [← Atrás](../README.md)
+[Índice del framework](../../../README.md) | [Irbis\Common](../README.md) | [Interfaces](../Interfaces/README.md)
 
 # Irbis\Common\Exceptions<!-- omit in toc -->
 

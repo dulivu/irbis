@@ -66,6 +66,8 @@ final class Action
 
     public function emitter(Response $response): ?EmitterInterface
     {
+        if ($response->isTerminal()) return null;
+
         $iErrorEmitter = $this->controller::$errorEmitter;
         $iFileEmitter = $this->controller::$fileEmitter;
         $iDataEmitter = $this->controller::$dataEmitter;
@@ -149,6 +151,10 @@ final class Action
     // asegura que un valor entregado siempre sea una instancia Response
     public function response(mixed $next, Response $previous): Response 
     {
+        if ($previous->isTerminal()) {
+            return $previous;
+        }
+
         if ($next === null) {
             return $previous;
         }

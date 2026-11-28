@@ -6,6 +6,7 @@ use Irbis\Common\Exceptions\OrmException;
 use Irbis\Orm\Model\Properties\OneToMany;
 use Irbis\Orm\Model\Properties\ManyToMany;
 use Irbis\Orm\Model\Properties\ManyToOne;
+use Irbis\Orm\Types\Schema;
 
 
 /**
@@ -27,6 +28,11 @@ class Record
     private array $data_prepared = [];
     private array $data_children = [];
     private array $method_cache = [];
+
+    public function getSchema(): ?Schema
+    {
+        return $this->recordset->schema;
+    }
 
     /**
      * Normalmente un Record se crea desde un RecordSet, utilizando insert o select
@@ -209,6 +215,17 @@ class Record
         }
     }
 
+    public function update(array $data): void
+    {
+        $this->fill($data);
+        $this->save();
+    }
+
+    public function delete(): void
+    {
+        $this->recordset->executeRecordDelete($this);
+    }
+
     /**
      * @api, permite asignar valores por medio de un arreglo
      * útil cuando se quiere aplicar en una sola línea
@@ -337,6 +354,11 @@ class Record
         $this->data_raw[$key] = $value;
     }
 
+    public function __getRawValue(string $key): mixed
+    {
+        return $this->data_raw[$key] ?? null;
+    }
+
     /**
      * wrapper para establecer múltiples valores crudos a la vez
      * @param array $values, los valores crudos a establecer
@@ -395,22 +417,7 @@ class Record
      */
     public function __executeUpdate(): void
     {
-        $connector = $this->recordset->connector;
-        $builder = $connector->builder;
-        $model = $this->backbone->name;
-
-        $to_update = $this->__getPrepared();
-        if (!$to_update) return; // Saltar, no hay datos para actualizar
-
-        [$update_query, $update_params] = $builder->updateQuery(
-            table: $model,
-            set: $to_update,
-            where: ['id' => $this->id],
-            statement: true
-        );
-
-        $stmt = $connector->prepare($update_query);
-        $stmt->execute($update_params);
+        $this->recordset->executeRecordUpdate($this);
     }
 
     /**
@@ -420,34 +427,7 @@ class Record
      */
     public function __executeJoins(): void
     {
-        $connector = $this->recordset->connector;
-        $builder = $connector->builder;
-        $joins = $this->backbone->getJoins();
-
-        foreach ($joins as $join) {
-            $join_table = $join['table'];
-            $join_relation = $join['relation'];
-            $join_fields = $join['fields'];
-            $join_id = (string) $this->data_raw[$join_relation];
-            $join_update = array_combine(
-                $join_fields, 
-                array_map(
-                    fn($field) => (string) $this->data_raw[$field], 
-                    $join_fields
-                )
-            );
-
-            if ($join_id && $join_update) {
-                [$update_query, $update_params] = $builder->updateQuery(
-                    table: $join_table,
-                    set: $join_update,
-                    where: ['id' => $join_id],
-                    statement: true
-                );
-                $stmt = $connector->prepare($update_query);
-                $stmt->execute($update_params);
-            }
-        }
+        $this->recordset->executeJoinUpdates($this);
     }
 
     /**
@@ -458,24 +438,6 @@ class Record
      */
     public function __executeDelete(bool $propagate = false): void
     {
-        if ($this->id === Model::NOID) return; // Saltar, no hay registro para eliminar
-
-        $connector = $this->recordset->connector;
-        $builder = $connector->builder;
-        $model = $this->backbone->name;
-
-        $delete_query = $builder->deleteQuery(
-            table: $model,
-            where: ['id:=' => [$this->id]],
-            statement: false
-        );
-
-        $connector->exec($delete_query);
-
-        if ($propagate) {
-            
-        }
-
-        $this->recordset->unset($this);
+        $this->recordset->executeRecordDelete($this);
     }
 }

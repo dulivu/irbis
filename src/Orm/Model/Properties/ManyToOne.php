@@ -41,9 +41,13 @@ class ManyToOne extends Property
 
     public function applyRead(mixed $value, Record $record): mixed
     {
+        if ($value === null) {
+            return null;
+        }
+
         if (!$value instanceof Record) {
             // $value = ID del registro referenciado
-            $rs = new RecordSet($this->target);
+            $rs = new RecordSet($this->target, $record->getSchema() ?: false);
             $rs->select($value);
             $value = $rs[0] ?? null;
         }
@@ -56,7 +60,7 @@ class ManyToOne extends Property
         if ($value === null) return $value;
 
         if (!$value instanceof Record) {
-            $rs = new RecordSet($this->target);
+            $rs = new RecordSet($this->target, $record->getSchema() ?: false);
 
             if (is_assoc($value)) {
                 $rs->insert($value);

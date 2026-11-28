@@ -1,4 +1,5 @@
 [← Atrás](../../README.md)
+[Índice del framework](../../README.md) | [Interfaces](Interfaces/README.md) | [Tools](Tools/README.md) | [FileSystem](FileSystem/README.md)
 
 # Irbis\Common<!-- omit in toc -->
 Herramientas transversales del framework y de uso general.

@@ -1,4 +1,5 @@
 [← Atrás](../../README.md)
+[Índice del framework](../../README.md) | [Http](../Http/README.md) | [Orm](../Orm/README.md)
 
 # Irbis\App<!-- omit in toc -->
 
@@ -75,7 +76,11 @@ Este ejemplo implementa una nueva aplicación que agrega a un Router general un 
 
 La propiedad de instancia `$directory` (tipo `Directory`) apunta al directorio de la aplicación.
 
-Pendiente: `forward()` ejecutará internamente otra ruta de la aplicación, como si la hubiera solicitado el cliente, y devolverá su `Response` (por ejemplo `$this->forward('/user/1')`). Hoy no está implementado y devuelve una `Response` vacía.
+`super()` pide al router que despache nuevamente la solicitud actual y devuelve la `Response`.
+
+Pendiente: `forward(Request $request)` declara la intención de despachar otra solicitud, pero hoy no está implementado y devuelve una `Response` vacía. Además, su implementación no importa `Irbis\Http\Request` en el namespace `Irbis\App`; no usar esta firma como API integrada hasta completarla.
+
+**Resolución de plantillas:** `@<alias>/ruta.html` se resuelve sustituyendo el prefijo por `<directorio de la aplicación>/Views`. El framework no busca un archivo alternativo ni corrige una ruta inexistente. Por ejemplo, `@irbis/layout-base.html` falla si esa ruta exacta no existe dentro de `IrbisApps/Base/Views`; tener `layout-base-w7.html` no genera automáticamente una sustitución. Esta condición corresponde al contenido de la aplicación. El emisor incluye la plantilla y tampoco la reemplaza.
 
 # Services
 

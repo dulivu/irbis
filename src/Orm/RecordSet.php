@@ -11,6 +11,7 @@ use Irbis\Orm\Model\Properties\OneToMany;
 use Irbis\Orm\Model\Properties\ManyToMany;
 use Irbis\Common\Exceptions\OrmException;
 use Irbis\Common\Tools\Json;
+use Irbis\Orm\Types\Schema;
 
 
 /**
@@ -23,6 +24,7 @@ class RecordSet extends ArrayObject
 {
     public readonly Connector $connector;
     public readonly Backbone $backbone;
+    public readonly ?Schema $schema;
 
     // referencia al registro de donde se originó este recordset
     public ?Record $parent_record = null;
@@ -32,10 +34,20 @@ class RecordSet extends ArrayObject
     private array $inserting = [];
     private array $selecting = [];
 
-    public function __construct ($name)
+    public function __construct(string $name, Schema|string|false|null $schema = null)
     {
         $this->connector = Connector::instance();
         $this->backbone = Backbone::instance($name);
+
+        if ($schema === false) {
+            $this->schema = null;
+        } elseif ($schema === null) {
+            $this->schema = $this->connector->getSchema();
+        } else {
+            $captured = $schema instanceof Schema ? $schema : new Schema($schema);
+            $this->connector->activateSchema($captured);
+            $this->schema = $captured;
+        }
     }
 
     public function __toString ()
@@ -146,7 +158,7 @@ class RecordSet extends ArrayObject
     public function filter (callable $fn): RecordSet
     {
         // el nuevo recordset no tiene relacion con este, se pierde el parent
-        $newset = new RecordSet($this->backbone->name);
+        $newset = new RecordSet($this->backbone->name, $this->schema ?: false);
 
         foreach ((array) $this as $k => $record) {
             if ($fn($record, $k)) { $newset[] = $record; }
@@ -169,7 +181,7 @@ class RecordSet extends ArrayObject
         if ($prepare_data) {
             $record->__setOrDefault($data);
         } else {
-            $record->__setRawValues($data);
+            $record->__setRawValues($this->mapRowColumnsToNames($data));
         }
         $this[] = $record;
         return $record;
@@ -229,6 +241,102 @@ class RecordSet extends ArrayObject
         return $this->inserting = $prepared;
     }
 
+    private function mapPreparedColumns(array $data): array
+    {
+        $mapped = [];
+        foreach ($data as $name => $value) {
+            $prop = $this->backbone->getProperty((string) $name);
+            $column = $prop ? ($prop->column ?: $prop->name) : (string) $name;
+            $mapped[$column] = $value;
+        }
+        return $mapped;
+    }
+
+    private function mapRowColumnsToNames(array $row): array
+    {
+        $mapped = [];
+        foreach ($row as $column => $value) {
+            $name = null;
+            foreach ($this->backbone->getProperties() as $prop) {
+                if (($prop->column ?: $prop->name) === (string) $column) {
+                    $name = $prop->name;
+                    break;
+                }
+            }
+            if ($name === null) {
+                foreach ($this->prepareJoinDescriptors() as $join) {
+                    foreach ($join['fields'] as $field) {
+                        $fieldName = is_array($field) ? ($field['name'] ?? null) : $field;
+                        $fieldColumn = is_array($field) ? ($field['column'] ?? $fieldName) : $field;
+                        if ($fieldColumn === (string) $column) {
+                            $name = $fieldName;
+                            break 2;
+                        }
+                    }
+                }
+            }
+            $mapped[$name ?? (string) $column] = $value;
+        }
+        return $mapped;
+    }
+
+    private function mapWhereColumns(array $where): array
+    {
+        $mapped = [];
+        foreach ($where as $key => $value) {
+            if (is_int($key) && is_array($value)) {
+                $mapped[$key] = $this->mapWhereColumns($value);
+                continue;
+            }
+            if (is_int($key)) {
+                $mapped[$key] = $value;
+                continue;
+            }
+            [$field, $operator] = array_pad(explode(':', (string) $key, 2), 2, '');
+            $prop = $this->backbone->getProperty($field);
+            $column = $prop ? ($prop->column ?: $prop->name) : $field;
+            if (!$prop) {
+                foreach ($this->prepareJoinDescriptors() as $join) {
+                    foreach ($join['fields'] as $joinField) {
+                        $fieldName = is_array($joinField) ? ($joinField['name'] ?? null) : $joinField;
+                        $fieldColumn = is_array($joinField) ? ($joinField['column'] ?? $fieldName) : $joinField;
+                        if ($fieldName === $field) {
+                            $column = $join['table'].'.'.$fieldColumn;
+                            break 2;
+                        }
+                    }
+                }
+            }
+            $mapped[$operator !== '' ? $column.':'.$operator : $column] = $value;
+        }
+        return $mapped;
+    }
+
+    private function prepareJoinDescriptors(): array
+    {
+        $joins = $this->backbone->getJoins();
+        foreach ($joins as &$join) {
+            $relationProp = $this->backbone->getProperty($join['relation'] ?? '');
+            $join['local']['column'] = $relationProp
+                ? ($relationProp->column ?: $relationProp->name)
+                : ($join['local']['column'] ?? $join['relation']);
+
+            if (!empty($join['join_model'])) {
+                $target = Backbone::instance($join['join_model']);
+                $join['fields'] = array_map(function ($field) use ($target): array {
+                    $name = is_array($field) ? ($field['name'] ?? '') : $field;
+                    $prop = $target->getProperty($name);
+                    return [
+                        'name' => $name,
+                        'column' => $prop ? ($prop->column ?: $prop->name) : $name
+                    ];
+                }, $join['fields']);
+            }
+        }
+        unset($join);
+        return $joins;
+    }
+
     /**
      * Ejecuta un insert de los registros preparados en bd
      * Si no se proporciona un subconjunto utiliza el subconjunto $inserting
@@ -245,13 +353,20 @@ class RecordSet extends ArrayObject
         if (!$prepared) return;
 
         $builder = $this->connector->builder;
-        $to_insert = array_map(fn($record) => $record->__getPrepared(), $prepared);
+        $to_insert = array_map(
+            fn($record) => $this->mapPreparedColumns($record->__getPrepared()),
+            $prepared
+        );
 
         if ($this->isOneToMany()) {
             // actualizar los fks relación 1-n
             $prop = $this->parent_property;
+            $targetProp = $this->backbone->getProperty($prop->target_property);
+            $targetColumn = $targetProp
+                ? ($targetProp->column ?: $targetProp->name)
+                : $prop->target_property;
             foreach ($to_insert as $i => $item) {
-                $to_insert[$i][$prop->target_property] = $this->parent_record->id;
+                $to_insert[$i][$targetColumn] = $this->parent_record->id;
                 $prepared[$i]->__setRawValue($prop->target_property, $this->parent_record);
             }
         }
@@ -263,7 +378,8 @@ class RecordSet extends ArrayObject
             table: $this->backbone->name,
             fields: array_keys($to_insert[0] ?? []),
             values: array_map(fn($i) => array_values($i), $to_insert),
-            statement: true
+            statement: true,
+            schema: $this->schema
         );
         
         $stmt = $this->connector->prepare($insert_query);
@@ -279,6 +395,69 @@ class RecordSet extends ArrayObject
         foreach($prepared as $i => $record) {
             $record->__setRawValue('id', $inserted_ids[$i]);
         }
+    }
+
+    public function executeRecordUpdate(Record $record): void
+    {
+        $to_update = $record->__getPrepared();
+        if (!$to_update) return;
+
+        [$query, $params] = $this->connector->builder->updateQuery(
+            table: $this->backbone->name,
+            set: $this->mapPreparedColumns($to_update),
+            where: ['id' => $record->id],
+            statement: true,
+            schema: $this->schema
+        );
+
+        $stmt = $this->connector->prepare($query);
+        $stmt->execute($params);
+    }
+
+    public function executeJoinUpdates(Record $record): void
+    {
+        foreach ($this->prepareJoinDescriptors() as $join) {
+            $join_table = $join['table'];
+            $join_relation = $join['relation'];
+            $join_fields = $join['fields'];
+            $join_id = (string) $record->__getRawValue($join_relation);
+            $join_update = [];
+            foreach ($join_fields as $field) {
+                $fieldName = is_array($field) ? ($field['name'] ?? null) : $field;
+                $fieldColumn = is_array($field) ? ($field['column'] ?? $fieldName) : $field;
+                if ($fieldName !== null) {
+                    $join_update[$fieldColumn] = (string) $record->__getRawValue($fieldName);
+                }
+            }
+
+            if ($join_id && $join_update) {
+                [$query, $params] = $this->connector->builder->updateQuery(
+                    table: $join_table,
+                    set: $join_update,
+                    where: ['id' => $join_id],
+                    statement: true,
+                    schema: $this->schema
+                );
+                $stmt = $this->connector->prepare($query);
+                $stmt->execute($params);
+            }
+        }
+    }
+
+    public function executeRecordDelete(Record $record): void
+    {
+        if ($record->id === Model::NOID) return;
+
+        [$query, $params] = $this->connector->builder->deleteQuery(
+            table: $this->backbone->name,
+            where: ['id' => $record->id],
+            statement: true,
+            schema: $this->schema
+        );
+        $stmt = $this->connector->prepare($query);
+        $stmt->execute($params);
+
+        $this->unset($record);
     }
 
     /**
@@ -336,16 +515,17 @@ class RecordSet extends ArrayObject
 
         [$select_query, $select_params] = $builder->selectQuery(
             table: $this->backbone->name,
-            joins: $this->backbone->getJoins(),
-            where: $where,
-            statement: true
+            joins: $this->prepareJoinDescriptors(),
+            where: $this->mapWhereColumns($where),
+            statement: true,
+            schema: $this->schema
         );
 
         $stmt = $this->connector->prepare($select_query);
         $stmt->execute($select_params);
 
         $row = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        return $row ? $row[0] : [];
+        return $row ? $this->mapRowColumnsToNames($row[0]) : [];
     }
 
     /**
@@ -367,21 +547,29 @@ class RecordSet extends ArrayObject
         if ($this->parent_record && !$where)
             throw new OrmException("can't perform select on related recordset without where condition");
 
-        $where = $this->prepareWhere($where);
+        $where = $this->mapWhereColumns($this->prepareWhere($where));
         $prepared = [];
         $builder = $this->connector->builder;
 
         // acepta 'col desc, otra' o ['col desc', 'otra']
         $order = array_filter(array_map('trim', is_string($order) ? explode(',', $order) : (array) $order));
+        $order = array_map(function (string $item): string {
+            $tokens = preg_split('/\s+/', trim($item));
+            if (!$tokens) return $item;
+            $prop = $this->backbone->getProperty($tokens[0]);
+            $tokens[0] = $prop ? ($prop->column ?: $prop->name) : $tokens[0];
+            return implode(' ', $tokens);
+        }, $order);
 
         [$select_query, $select_params] = $builder->selectQuery(
             table: $this->backbone->name,
-            joins: $this->backbone->getJoins(),
+            joins: $this->prepareJoinDescriptors(),
             where: $where,
             order: $order,
             limit: $limit,
             offset: $offset,
-            statement: true
+            statement: true,
+            schema: $this->schema
         );
 
         $stmt = $this->connector->prepare($select_query);
@@ -409,13 +597,16 @@ class RecordSet extends ArrayObject
 
         if ($this->isOneToMany()) {
             $prop = $this->parent_property;
-            $update_query = $builder->updateQuery(
+            [$update_query, $update_params] = $builder->updateQuery(
                 table: $this->backbone->name,
-                set: [ $prop->target_property => $this->parent_record->id ],
-                where: [ 'id:in' => $this->ids($prepared) ]
+                set: $this->mapPreparedColumns([ $prop->target_property => $this->parent_record->id ]),
+                where: [ 'id:in' => $this->ids($prepared) ],
+                statement: true,
+                schema: $this->schema
             );
 
-            $this->connector->exec($update_query);
+            $stmt = $this->connector->prepare($update_query);
+            $stmt->execute($update_params);
 
             foreach ($prepared as $record) {
                 $record->__setRawValue($prop->target_property, $this->parent_record);
@@ -451,12 +642,15 @@ class RecordSet extends ArrayObject
 
         $where = $property->nmWhere($parent, $prepared);
         
-        $query = $builder->deleteQuery(
+        [$query, $params] = $builder->deleteQuery(
             table: $property->nm_table,
-            where: $where
+            where: $where,
+            statement: true,
+            schema: $this->schema
         );
 
-        $this->connector->exec($query);
+        $stmt = $this->connector->prepare($query);
+        $stmt->execute($params);
     }
 
     /**
@@ -476,14 +670,17 @@ class RecordSet extends ArrayObject
 
         $ids = array_map(fn($record) => $property->nmIds($parent, $record), $prepared);
 
-        $nm_query = $builder->insertQuery(
+        [$nm_query, $nm_params] = $builder->insertQuery(
             table: $property->nm_table,
             fields: [$property->nm1, $property->nm2],
             values: $ids,
-            ignore: true
+            ignore: true,
+            statement: true,
+            schema: $this->schema
         );
 
-        $this->connector->exec($nm_query);
+        $stmt = $this->connector->prepare($nm_query);
+        $stmt->execute($nm_params);
     }
 
     /**
@@ -502,21 +699,26 @@ class RecordSet extends ArrayObject
 
         if ($parent->id === Model::NOID || !$this->isManyToMany()) return;
 
-        $joins = $this->backbone->getJoins();
+        $joins = $this->prepareJoinDescriptors();
 
         array_unshift($joins, [
+            'type' => 'INNER',
             'table' => $prop->nm_table,
-            'query' => 'INNER JOIN '.str_quote($prop->nm_table)
-                .' ON '.str_dot_quote($prop->name, $prop->nm_table).' = '.str_dot_quote('{{table}}.id')
+            'fields' => [],
+            'local' => ['table' => $prop->nm_table, 'column' => $prop->name],
+            'foreign' => ['table' => '{{base}}', 'column' => 'id']
         ]);
 
-        $query_nm = $builder->selectQuery(
+        [$query_nm, $query_params] = $builder->selectQuery(
             table: $this->backbone->name,
             joins: $joins,
-            where: ["{$prop->nm_table}.{$prop->target_property}" => $parent->id]
+            where: ["{$prop->nm_table}.{$prop->target_property}" => $parent->id],
+            statement: true,
+            schema: $this->schema
         );
 
-        $stmt = $this->connector->query($query_nm);
+        $stmt = $this->connector->prepare($query_nm);
+        $stmt->execute($query_params);
 
         $this->exchangeArray([]); // Limpia el conjunto
 
@@ -618,15 +820,18 @@ class RecordSet extends ArrayObject
         return $this;
     }
 
-    public static function bind (string $model): RecordSet {
-        $rs = new self($model);
+    public static function bind (string $model, bool $rebuild = false, ?Schema $schema = null): RecordSet {
+        // El bind sin esquema siempre fuerza main y nunca captura el esquema por defecto.
+        $rs = new self($model, $schema ?? false);
 
         $rs
             ->connector
             ->builder
             ->bindModel(
                 $rs->connector, 
-                $rs->backbone
+                $rs->backbone,
+                $rebuild,
+                $schema
             );
 
         return $rs;

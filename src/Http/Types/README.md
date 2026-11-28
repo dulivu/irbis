@@ -1,4 +1,5 @@
 [← Atrás](../README.md)
+[Índice del framework](../../../README.md) | [Irbis\Http](../README.md) | [Request y Response](../README.md)
 
 # Irbis\Http\Types<!-- omit in toc -->
 

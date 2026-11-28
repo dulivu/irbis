@@ -109,8 +109,10 @@ class Application
     {
         $arguments = [];
         $options = [];
+        $valueOptions = ['schema', 'schema_url'];
 
-        foreach ($input as $arg) {
+        for ($i = 0, $count = count($input); $i < $count; $i++) {
+            $arg = $input[$i];
             if (str_starts_with($arg, '--')) {
                 // Opción larga: --name=value o --flag
                 $name = substr($arg, 2);
@@ -118,7 +120,15 @@ class Application
                     [$name, $value] = explode('=', $name, 2);
                     $options[$name] = $value;
                 } else {
-                    $options[$name] = true;
+                    if (in_array($name, $valueOptions, true)) {
+                        if (!isset($input[$i + 1]) || str_starts_with($input[$i + 1], '-')) {
+                            $options[$name] = null;
+                        } else {
+                            $options[$name] = $input[++$i];
+                        }
+                    } else {
+                        $options[$name] = true;
+                    }
                 }
             } elseif (str_starts_with($arg, '-') && $arg !== '-') {
                 // Opción corta: -f

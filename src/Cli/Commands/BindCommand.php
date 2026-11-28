@@ -6,13 +6,13 @@ use Irbis\Cli\Command;
 use Irbis\Cli\Output;
 use Irbis\Orm\RecordSet;
 use Irbis\Orm\Connector;
+use Irbis\Orm\Types\Schema;
 
-// TODO: aun falta terminar de implementar el ORM
 class BindCommand extends Command
 {
     public string $name = 'bind';
     public string $description = 'Enlaza un modelo a la base de datos (crea la tabla)';
-    public string $usage = 'irbis bind <model_name> [--rebuild]';
+    public string $usage = 'irbis bind <model_name> [--schema ALIAS|--schema=ALIAS] [--schema_url VALUE|--schema_url=VALUE] [--rebuild]';
 
     public function handle(): int
     {
@@ -24,29 +24,80 @@ class BindCommand extends Command
             Output::line($this->usage);
             return 1;
         }
-
-        $rebuild = $this->hasOption('rebuild');
-
-        if ($rebuild) {
-            Output::warning("Reconstruyendo tabla '{$modelName}'...");
-            
-            // Eliminar tabla existente
-            $db = Connector::instance();
-            $db->query("DROP TABLE IF EXISTS {$modelName}");
-            
-            Output::info('Tabla eliminada');
+        if (count($this->arguments) !== 1) {
+            Output::error('El comando bind solo acepta un nombre de modelo');
+            Output::line();
+            Output::line($this->usage);
+            return 1;
         }
 
-        // Enlazar el modelo (crea la tabla)
-        Output::info("Enlazando modelo '{$modelName}'...");
-        $model = RecordSet::bind($modelName);
-
-        Output::success("Modelo '{$modelName}' enlazado correctamente");
-        
-        if ($rebuild) {
-            Output::warning('La tabla ha sido recreada. Los datos anteriores se han perdido.');
+        foreach (array_keys($this->options) as $name) {
+            if (!in_array($name, ['rebuild', 'schema', 'schema_url'], true)) {
+                Output::error("Opción desconocida para bind: --{$name}");
+                return 1;
+            }
         }
 
-        return 0;
+        $rebuildOption = $this->option('rebuild', false);
+        if ($rebuildOption !== false && $rebuildOption !== true) {
+            Output::error('La opción --rebuild no acepta valores');
+            return 1;
+        }
+        $rebuild = $rebuildOption === true;
+
+        $schemaAlias = $this->option('schema', false);
+        $schemaUrl = $this->option('schema_url', false);
+        if ($schemaAlias === null || $schemaUrl === null) {
+            Output::error('Falta el valor de una opción --schema o --schema_url');
+            return 1;
+        }
+        if ($schemaAlias === false && $schemaUrl !== false) {
+            Output::error('La opción --schema_url requiere --schema');
+            return 1;
+        }
+        if ($schemaAlias !== false && ($schemaAlias === '' || !is_string($schemaAlias))) {
+            Output::error('La opción --schema requiere un alias');
+            return 1;
+        }
+        if ($schemaUrl !== false && ($schemaUrl === '' || !is_string($schemaUrl))) {
+            Output::error('La opción --schema_url requiere una URL');
+            return 1;
+        }
+
+        try {
+            $schema = null;
+            if ($schemaAlias !== false) {
+                $connector = Connector::instance();
+                $driver = $connector->getAttribute(\PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'sqlite') {
+                    if ($schemaUrl === false) {
+                        throw new \InvalidArgumentException("SQLite schema '{$schemaAlias}' requires a URL");
+                    }
+                    $schema = Schema::fromBasePath((string) $schemaAlias, (string) $schemaUrl);
+                } else {
+                    if ($schemaUrl !== false) {
+                        throw new \InvalidArgumentException('schema_url only applies to SQLite');
+                    }
+                    $schema = new Schema((string) $schemaAlias);
+                }
+            }
+
+            if ($rebuild) {
+                Output::warning("Reconstruyendo y migrando tabla del modelo '{$modelName}'...");
+            } else {
+                Output::info("Enlazando modelo '{$modelName}'...");
+            }
+
+            RecordSet::bind($modelName, $rebuild, $schema);
+
+            Output::success("Modelo '{$modelName}' enlazado correctamente");
+            if ($rebuild) {
+                Output::info('Reconstrucción completada; las columnas comunes conservan sus datos.');
+            }
+            return 0;
+        } catch (Throwable $e) {
+            Output::error($e->getMessage());
+            return 1;
+        }
     }
 }

@@ -1,4 +1,5 @@
 [← Atrás](../../README.md)
+[Índice del framework](../../README.md) | [Routing](Routing/README.md) | [Constraints](Constraints/README.md) | [Emitters](Emitters/README.md)
 
 # Irbis\Http<!-- omit in toc -->
 
@@ -202,8 +203,8 @@ public function data(mixed $data, mixed $merge = false): void;
 public function file(string|File $path): void;
 // envía respuesta al cliente
 public function send(): void;
-// establece cabeceras de redirección, limpia los datos y TERMINA la ejecución (die)
-public function redirect(string $url, int|Status $status = 302): void;
+// establece una respuesta terminal de redirección y devuelve esta misma Response
+public function redirect(string $url, int|Status $status = 302): self;
 // Datos de la respuesta como arreglo; isAssoc() indica si son asociativos
 public function getAssoc(): array;
 public function isAssoc();
@@ -235,6 +236,11 @@ $response = new Response();
 $response->data(['title' => 'Home', 'user' => $currentUser], true);
 $response->file('views/home.html');
 $response->send();
+
+// 5. Devolver una redirección terminal
+$response = new Response();
+$response = $response->redirect('/desktop');
+return $response; // Server gestiona commit/rollback y después exit()
 ```
 
 ## Flujo respuesta desde tercero
@@ -300,8 +306,10 @@ $file = Request::get('https://example.com/files/report.pdf')->save('downloads/*'
    - Hasta corregirlo, usar solo la forma getter (`query('page')`, `input('*')`).
    - Los shortcuts `Request::get()`, `post()`, etc. con `query: [...]` usan ese setter, así que también fallan si se pasan parámetros de query.
 
-5. **`Response::redirect()` termina la ejecución**
-   - Envía las cabeceras y llama a `die()`. No ejecutar código después de `redirect()`.
+5. **`Response::redirect()` es terminal pero no termina PHP**
+   - `redirect()` devuelve la propia `Response`, establece `Location`, limpia datos/cuerpo y marca `terminal=true`.
+   - Ya no llama a `die()` ni produce terminación directa.
+   - El router devuelve esa respuesta sin continuar con datos posteriores de la acción; `Server::exit()` realiza el `emit()` y `exit` del proceso.
 
 6. **Body en GET y HEAD**
    - `Request::send()` lanza `RuntimeException` si estos métodos llevan body.

@@ -32,15 +32,16 @@ class Join implements JoinInterface
 
     public function buildJoinArray(): array
     {
-        $join_table = str_quote($this->join_table);
-        $join_part1 = str_dot_quote("{{table}}.{$this->join_relation}");
-        $join_part2 = str_dot_quote("{$this->join_table}.id");
-
+        // Las tablas declaradas aquí son nombres de modelo. El builder aplica
+        // la calificación del Schema capturado por el RecordSet en ejecución.
         return [
+            'type' => 'LEFT',
+            'join_model' => $this->join_model,
             'table' => $this->join_table,
             'fields' => $this->join_fields,
             'relation' => $this->join_relation,
-            'query' => "LEFT JOIN {$join_table} ON {$join_part1} = {$join_part2}"
+            'local' => ['table' => '{{base}}', 'column' => $this->join_relation],
+            'foreign' => ['table' => $this->join_table, 'column' => 'id']
         ];
     }
 

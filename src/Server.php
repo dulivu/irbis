@@ -14,10 +14,12 @@ use Irbis\Common\Traits\Singleton;
 use Irbis\Common\Traits\Events;
 use Irbis\Common\FileSystem\FileConfig;
 use Irbis\Http\Request;
+use Irbis\Http\Response;
 use Irbis\Http\Routing\Router;
 use Irbis\App\Controller;
 use Irbis\App\Services;
 use Irbis\App\Hooks;
+use Irbis\Orm\Connector;
 use Irbis\Terminal\Controller as TerminalController;
 
 
@@ -112,12 +114,6 @@ final class Server
                 Services::register($name, new $klass());
             }
         });
-        
-        // inicializar controladores, funciones de arranque
-        $self->walkControllers(function($controller) use ($self) {
-            if (method_exists($controller, 'init'))
-                $controller->init($self->request);
-        });
 
         // registrar rutas de cada controlador
         $self->walkControllers(function ($controller) use ($self) {
@@ -126,13 +122,44 @@ final class Server
             }
         });
 
+        // inicializar controladores, funciones de arranque
+        $self->walkControllers(function($controller) use ($self) {
+            if (method_exists($controller, 'init'))
+                $controller->init($self->request);
+        });
+
+        // iniciar transacción
+        $connector = Connector::instance();
+        $connector->beginTransaction();
+
         // despachar la petición y obtener la respuesta
         $response = $self->router->dispatch();
         $self->fire('dispatch', response: $response, request: $self->request);
-        
-        // guardar estado y enviar respuesta
-        $self->state->save();
+
+        if ($response->error) {
+            $connector->rollBack();
+            $connector->resetSchema();
+        } else {
+            $connector->commit();
+            $self->state->save();
+            $connector->resetSchema();
+        }
+
+        self::exit($response);
+    }
+
+    public static function emit(Response $response): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $response->send();
+    }
+
+    public static function exit(Response $response): void
+    {
+        self::emit($response);
+        exit;
     }
 
     private function configFileWithDefaults(): FileConfig
@@ -154,6 +181,18 @@ final class Server
                 foreach ($values as $k => $v)
                     $state->set("{$section}.{$k}", $v);
         }
+
+        if ($state->get('http.rate_limit_requests_per_minute') === null) {
+            $state->set('http.rate_limit_requests_per_minute', 60);
+        }
+
+        $rateLimit = $state->get('http.rate_limit_requests_per_minute');
+        if (!is_int($rateLimit) || $rateLimit <= 0) {
+            throw new InvalidArgumentException(
+                'Invalid http.rate_limit_requests_per_minute: expected an integer greater than zero'
+            );
+        }
+
         return $state;
     }
 }

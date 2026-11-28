@@ -22,6 +22,7 @@ class Response
     public ?Request $origin = null;
     public ?File $file = null; // envío
     public ?HttpException $error = null; // envío
+    public bool $terminal = false; // envío terminal, por ejemplo redirección
 
     private string $body; // recepción
     private array $data = []; // envío
@@ -79,15 +80,20 @@ class Response
         $emitter->emit($this);
     }
 
-    public function redirect(string $url, int|Status $status = 302): void 
+    public function redirect(string $url, int|Status $status = 302): self 
     {
         $this->status = Status::ensure($status);
         $this->headers = new Headers(['Location' => $url]);
         $this->body = '';
         $this->data = [];
         $this->file = null;
-        $this->send();
-        die();
+        $this->terminal = true;
+        return $this;
+    }
+
+    public function isTerminal(): bool
+    {
+        return $this->terminal;
     }
 
     public function body(): string 

@@ -1,3 +1,7 @@
+[← Atrás](../README.md)
+
+[Índice del framework](../../../README.md) | [Irbis\Orm](../README.md) | [Builders](../Builders/README.md)
+
 # Irbis\Orm\Model<!-- omit in toc -->
 
 Este documento describe las clases auxiliares del modelo: `Method` (métodos declarados en un modelo) y `Property` (base de cada propiedad), además de los tipos de propiedad disponibles en `Properties`.
@@ -30,6 +34,8 @@ Representa un método del modelo. Al declarar `Backbone` recorre los métodos de
 Cada llamada trabaja sobre una copia del `Method` (`Backbone::getMethod` devuelve un clon), así que la pila original no se consume.
 
 ```php
+
+Si `column` se establece, el nombre PHP y el nombre SQL pueden diferir. [`RecordSet`](../RecordSet.php) aplica la correspondencia `name` ↔ `column` en insert, update, select, filtros, orden, lectura de filas y capturas directas `new Record('Modelo', id)`.php
 // Models/Curso.php
 class Curso extends Model {
     public function resumen($record, string $prefijo = ''): string {
@@ -140,6 +146,8 @@ Cada tipo está en `Irbis\Orm\Model\Properties`. La columna **SQL** es la que ge
 | `ManyToMany` | Sin columna (tabla intermedia) | `RecordSet` | `target`. `store` es `false` por defecto |
 
 `Types` es un enum con los tipos soportados. Los tipos no soportados por el builder lanzan `InvalidArgumentException` al crear la tabla.
+
+Para `ManyToOne`, `applyRead($value, $record)` devuelve `null` inmediatamente cuando `$value === null`. Ver [`ManyToOne.php`](Properties/ManyToOne.php). Este comportamiento confirma solo el caso nulo; no afirma que exista el registro destino ni administra su carga o ciclo de vida.
 
 ---
 

@@ -1,4 +1,5 @@
 [← Atrás](../../README.md)
+ [Navegación: README del paquete] | [Builders](Builders/README.md) | [Model](Model/README.md)
 
 # Irbis\Orm<!-- omit in toc -->
 
@@ -17,9 +18,18 @@ El uso se apoya en dos clases:
 - `Irbis\Common\Tools` - JSON y helpers (`is_assoc`, `str_camel_to_snake`)
 - `Irbis\Common\Exceptions` - `OrmException`
 
+**Arquitectura de ejecución**
+- [`RecordSet`](RecordSet.php) es el consumidor confirmado de `QueryInterface` y prepara las consultas, placeholders y asociaciones.
+- [`Record`](Record.php) delega `update`, `delete` y la ejecución de JOINs en su `RecordSet`; no genera SQL directamente.
+- `RecordSet` traduce nombres de propiedad a nombres de columna en insert, update, select, filtros, orden y lectura de filas.
+- Los JOINs se representan como descriptores semánticos `type/table/fields/local/foreign/join_model`; los builders resuelven esas estructuras y generan SQL citado.
+- Una selección ManyToMany usa un descriptor JOIN a la tabla intermedia y se ejecuta como prepared statement.
+
 ## Contenido del documento<!-- omit in toc -->
 
 - [Configuración](#configuración)
+- [Transacciones y savepoints](#transacciones-y-savepoints)
+- [Esquemas y scope](#esquemas-y-scope)
 - [Declarar un modelo](#declarar-un-modelo)
   - [Tipos de propiedad](#tipos-de-propiedad)
   - [Parámetros comunes](#parámetros-comunes)
@@ -43,6 +53,7 @@ El uso se apoya en dos clases:
 ---
 
 ## Contenido relacionado<!-- omit in toc -->
+- [Builders](Builders/README.md) - Contrato de extensión SQL, registro de drivers y diferencias entre motores.
 - [Model](Model/README.md) - Clases `Method` y `Property`, y los tipos de propiedad declarados.
 
 ---
@@ -62,6 +73,153 @@ La conexión se toma de la clave `database` del estado del servidor y se abre un
 ```
 
 El driver se detecta desde el DSN: `sqlite`, `mysql` o `pgsql`.
+
+---
+
+# Transacciones y savepoints
+
+[`Irbis\Orm\Connector`](Connector.php) añade sobre PDO operaciones explícitas de savepoint:
+
+```php
+public function savepoint(string $name): bool;
+public function rollBack(string $savepoint = ''): bool;
+public function release(string $name): void;
+public function withSavepoint(string $name, callable $operation): mixed;
+```
+
+`Irbis\Server::dispatch()` es el propietario confirmado de la transacción externa de una petición:
+abre la transacción antes de despachar y ejecuta `commit()` o `rollBack()` según el estado de la
+respuesta. Los controladores no deben cerrar esa transacción con commit o rollback completo salvo
+que estén deliberadamente gestionando una operación que posea una transacción externa propia.
+Commit completo persiste el trabajo de la transacción exterior; rollback completo descarta ese
+trabajo.
+
+La sintaxis válida para un nombre de savepoint es `/^[A-Za-z_][A-Za-z0-9_]*$/D`: debe comenzar
+por una letra ASCII o `_`, y puede continuar con letras, dígitos ASCII o `_`. Un nombre inválido
+lanza `InvalidArgumentException`.
+
+- `savepoint($name)` crea el savepoint y requiere una transacción activa. Sin ella lanza
+  `LogicException`.
+- `rollBack($name)` revierte las operaciones realizadas desde ese savepoint, pero conserva las
+  operaciones anteriores dentro de la transacción exterior. Sin nombre ejecuta el rollback
+  completo de PDO y devuelve `false` si no hay transacción activa.
+- `release($name)` libera el savepoint dentro de la transacción exterior. **No hace commit:** los
+  cambios pueden seguir formando parte de la transacción y serán confirmados por el commit final
+  del `Server` o por otro commit deliberado. También requiere una transacción activa.
+- `withSavepoint($name, $operation)` crea el savepoint, ejecuta el `callable`, libera el
+  savepoint en éxito y devuelve su resultado. Ante una excepción revierte hasta el savepoint,
+  libera el marcador y vuelve a lanzar la excepción original. Si rollback o release fallan,
+  lanza una `RuntimeException` que describe el fallo de limpieza y conserva la excepción original
+  en `previous`. El rollback y release internos son una compensación por la excepción, no un
+  commit ni el cierre de la transacción exterior.
+
+Ejemplo dentro de una acción de controlador:
+
+```php
+#[Action('/invoice/process')]
+final public function processInvoice($request)
+{
+    $facturas = $request->input('facturas', []);
+    $connector = \Irbis\Orm\Connector::instance();
+
+    $connector->withSavepoint('facturas', function () use ($facturas) {
+        $facturasSet = new \Irbis\Orm\RecordSet('SunatInvoice');
+        foreach ($facturas as $factura) {
+            $facturasSet->insert($factura);
+            // operaciones adicionales que deban revertirse juntas
+        }
+    });
+
+    return 'Facturas procesadas';
+}
+```
+
+El ejemplo supone que el `Server` ya abrió la transacción exterior de la petición y que `SunatInvoice`
+es un modelo real registrado en la aplicación. `withSavepoint()` no inicia una transacción por sí
+mismo.
+
+**Soporte de drivers:** el comportamiento de los savepoints fue comprobado con SQLite en
+[`tests/TransactionSqlite.php`](../../tests/TransactionSqlite.php). La sintaxis usa
+`SAVEPOINT`, `ROLLBACK TO SAVEPOINT` y `RELEASE SAVEPOINT`; MySQL, PostgreSQL y otros drivers pueden
+soportarla, pero no se ha declarado ni probado aquí su semántica integrada con el framework.
+El proyecto no incluye `BuilderMssql` ni soporte confirmado de SQL Server/MSSQL.
+
+---
+
+# Esquemas y scope
+
+`Irbis\Orm\Types\Schema` identifica un alcance SQL. Un esquema tiene un alias seguro y una URL opcional:
+
+```php
+use Irbis\Orm\Connector;
+use Irbis\Orm\Types\Schema;
+use Irbis\Orm\RecordSet;
+
+$tenant = new Schema('tenant', '/srv/irbis/tenants/acme.db3');
+$connector = Connector::instance();
+
+$connector->setSchema($tenant);       // activa SQLite y fija el default
+$tenantUsers = new RecordSet('Users'); // captura el default
+
+$connector->activateSchema($tenant); // adjunta sin cambiar getSchema()
+$connector->resetSchema();            // vuelve a main para nuevos RecordSet
+```
+
+El constructor rechaza aliases reservados `main`/`temp` y nombres que no sean identificadores SQL seguros. No configura ni activa una conexión por sí mismo.
+
+`Connector::setSchema(Schema)` activa el esquema y luego lo guarda como default. `activateSchema(Schema)` solo activa. `getSchema()` devuelve el default actual y `resetSchema()` lo elimina; no cambia el scope ya capturado por un `RecordSet`.
+
+`RecordSet(string $name, Schema|string|false|null $schema = null)` resuelve el alcance al construirse:
+
+| Argumento | Comportamiento |
+|---|---|
+| `null` | Captura `Connector::getSchema()` |
+| `false` | Fuerza la base `main` |
+| `Schema` | Activa ese esquema explícito y congela ese objeto |
+| `string` | Ejecuta `new Schema($string)`; con SQLite exige luego una URL y rechazará un string aislado |
+
+```php
+new RecordSet('Users');                 // default actual
+new RecordSet('Users', false);          // fuerza main
+new RecordSet('Users', $tenant);        // explícito
+new RecordSet('Users', 'tenant');       // crea Schema('tenant') sin URL
+```
+
+El alcance queda congelado en `RecordSet::$schema`. `filter()` crea un nuevo conjunto conservando ese alcance. Los `Record` creados mantienen el alcance de su conjunto; al leer y guardar `ManyToOne`, `OneToMany` y `ManyToMany`, las relaciones crean `RecordSet` con el mismo scope. El builder propaga el scope a filtros, SELECT/INSERT/UPDATE/DELETE, JOIN y la tabla pivote ManyToMany.
+
+En SQLite, `Schema::attach()` llama a `attachSchemaQuery()`, que devuelve `[sql, params]` para `ATTACH DATABASE ? AS <alias>`. Cada conexión se registra una sola vez por combinación alias+URL mediante un `WeakMap` enlazado a la instancia `Connector`. Reusar el mismo alias con otra URL en esa conexión lanza `PDOException`. La entrada termina con la conexión si el `WeakMap` deja de alcanzarla. `resetSchema()` no desadjunta bases ya adjuntas ni cambia de forma independiente las conexiones.
+
+- SQLite: califica tablas como `<alias>.<tabla>` y adjunta la URL.
+- MySQL/PostgreSQL: `attachSchemaQuery()` no realiza `ATTACH`; el ámbito solo califica tablas/objetos por alias.
+- SQLite requiere una URL no vacía para adjuntar. Pasar `new RecordSet('Users', 'tenant')` prepara `Schema('tenant', null)` y será rechazado.
+- `Schema::fromBasePath($alias, $relativeUrl)` requiere una ruta relativa a `BASE_PATH`. Rechaza absoluta, traversal `..`, NUL, directorios padres fuera de `BASE_PATH` y objetivos que escapen por symlinks. El archivo objetivo puede no existir; el directorio padre debe existir.
+- Ejemplo seguro:
+  ```php
+  $tenant = Schema::fromBasePath('tenant_acme', 'tmp/acme.db3');
+  ```
+- Alias/URL no son entrada HTTP segura por sí mismos. La aplicación debe resolverlos desde datos administrativos después de autenticar y autorizar al usuario.
+- No se gestiona una clave de alias o URL en `state.ini`; no se agregaron cambios al formato de `state.ini`.
+- Las entradas adjuntas mantienen su lifetime con la conexión. Pueden seguir adjuntas hasta que esa conexión deje de usarse; `resetSchema()` solo elimina el default.
+
+Ejemplo de resolución en una acción autenticada (el alias y URL deben provenir de configuración autorizada, no del request):
+
+```php
+#[Action('/tenant/users', constraints: Auth::class)]
+final public function users($request)
+{
+    $tenant = $request->user->tenant; // dato ya resuelto tras autenticar
+    $schema = new Schema($tenant->alias, $tenant->databaseUrl);
+
+    $users = new RecordSet('Users', $schema);
+    return $users->select();
+}
+```
+
+**Limitaciones conocidas**
+
+- No se afirma soporte seguro de claves foráneas SQLite cruzadas entre bases adjuntas: una tabla creada con referencia a otra base requiere el comportamiento específico de SQLite y no está implementada ni validada por el framework. Mantenga relaciones de clave foránea dentro del mismo alcance hasta verificar una prueba real.
+- El reset del scope no desadjunta bases SQLite ni inicia una operación transaccional global. Cada `RecordSet` congelado puede seguir usando su objeto adjunto dentro de la misma conexión.
+- `--schema` y `--schema_url` son opciones exclusivas de `bind`; no cambian el esquema general ni se persisten como estado.
 
 ---
 
@@ -176,19 +334,44 @@ echo $cursos[0]->resumen('Curso: '); // "Curso: Mates (4 alumnos)"
 
 # Crear tablas con bind
 
-`RecordSet::bind()` enlaza un modelo: crea su tabla si no existe. Llámalo una vez por modelo, por ejemplo al arrancar la aplicación.
+`RecordSet::bind(string $model, bool $rebuild = false, ?Schema $schema = null): RecordSet` enlaza un modelo. La firma fue comprobada en [`RecordSet`](RecordSet.php). Sin `rebuild`, crea la tabla si no existe; con `rebuild=true`, delega al builder una reconstrucción controlada.
 
 ```php
 use Irbis\Orm\RecordSet;
 
-RecordSet::bind('Actors');  // crea la tabla 'actors' si no existe
-RecordSet::bind('Users');   // Users apunta a Actors: Actors debe enlazarse primero
+RecordSet::bind('Actors');                 // crea 'actors' si no existe
+RecordSet::bind('Users');                  // Users apunta a Actors: Actors debe existir
+RecordSet::bind('Users', true);            // SQLite: reconstruye 'users'
+
+$tenant = Schema::fromBasePath('tenant_acme', 'tmp/acme.db3');
+RecordSet::bind('Users', false, $tenant); // DDL solo en tenant_acme
 ```
 
-- Usa `CREATE TABLE IF NOT EXISTS`, así que es seguro llamarlo en cada arranque.
-- **No modifica tablas existentes.** Si agregas una propiedad a un modelo, su columna no aparece. Los cambios de estructura se aplican a mano.
+- Sin `Schema`, el bind fuerza el ámbito `main` internamente mediante `false`; no conserva ni captura `Connector::getSchema()`.
+- Con `Schema`, el bind activa el esquema para esta operación y pasa el mismo objeto al builder. La activación no modifica el esquema por defecto: si `getSchema()` era `null`, continúa siendo `null`.
+- En SQLite, un bind con scope usa `tenant.sqlite_master` para comprobar tablas, califica el DDL con `tenant.<tabla>`, usa referencias y claves locales, y crea una tabla pivote con alcance `tenant`.
+- En rebuild SQLite, las consultas de estructura usan `PRAGMA tenant.table_info(...)`, el `foreign_key_check` usa `PRAGMA tenant.foreign_key_check` y la reconstrucción se ejecuta dentro del mismo scope.
+- La misma conexión puede contener tablas `main` y adjuntas: un bind de scope no elimina ni reemplaza el bind principal.
+- Sin rebuild, si la tabla ya existe lanza `OrmException`: no modifica su estructura.
+- Con rebuild en SQLite, la tabla existente sí se reemplaza en una transacción. Conserva por nombre las columnas comunes; conserva el ID y los datos compatibles, pero las columnas que desaparecen del modelo no se restauran.
+- Una nueva columna `required` aborta si hay filas existentes. Una nueva columna opcional queda `NULL`.
+- Antes de reemplazar, SQLite valida también:
+  - valores existentes `NULL` en columnas que pasaron a `required`;
+  - compatibilidad de tipos existentes con el tipo declarado;
+  - duplicados para restricciones `UNIQUE`;
+  - valores huérfanos de claves foráneas `ManyToOne`;
+  - `PRAGMA foreign_key_check` después de reconstruir.
+- El rebuild usa una snapshot `TEMP`, desactiva temporalmente `foreign_keys`, reemplaza la tabla y restaura el valor anterior de `PRAGMA` en éxito o rollback.
+- El rebuild, con o sin `Schema`, aborta si ya existe una transacción SQLite activa. Comprueba `inTransaction()` antes de empezar y por eso no puede utilizar una savepoint interna para envolver un rebuild anidado.
+- Distinto al rebuild, las operaciones normales de bind SQLite usan una savepoint si detectan una transacción activa; si no hay transacción, crean una transacción propia y hacen commit/rollback.
+- Ante validación o DDL fallido ejecuta `ROLLBACK`, elimina la snapshot y restaura `PRAGMA foreign_keys`. Esto limita el daño dentro de SQLite, pero no sustituye un respaldo externo.
+- **No es una migración completa ni una garantía de producción:** debe respaldarse externamente antes de rebuild. No renombra columnas ni conserva columnas eliminadas.
 - El destino de un `ManyToOne` debe estar enlazado antes. Si no, lanza `OrmException`.
 - La tabla intermedia de un `ManyToMany` se crea al enlazar el segundo de los dos modelos.
+
+**CLI:** `irbis bind <model> [--rebuild] [--schema ALIAS] [--schema_url PATH]` llama a `RecordSet::bind()`. La CLI carga `Server` y sus aplicaciones registradas, así que el modelo debe existir en esos controladores cargados. Ante modelo inexistente, tabla ya existente sin rebuild, tabla inexistente con rebuild o validación fallida, el comando muestra el error y devuelve código `1`. Ver [CLI](../Cli/README.md).
+
+**Motores:** solo SQLite tiene implementación de rebuild y está comprobada por el autoverificador existente. MySQL y PostgreSQL rechazan rebuild con `OrmException`; sus binds normales siguen presentes pero no están validados por este documento.
 
 ---
 
@@ -196,7 +379,7 @@ RecordSet::bind('Users');   // Users apunta a Actors: Actors debe enlazarse prim
 
 ```php
 $cursos = new RecordSet('Curso');     // trabaja con un modelo ya enlazado
-$cursos = RecordSet::bind('Curso');   // enlaza (si hace falta) y devuelve el RecordSet
+$cursos = RecordSet::bind('Curso');   // exige tabla inexistente; crea y devuelve el RecordSet
 ```
 
 `RecordSet` extiende `ArrayObject`: se puede contar, indexar y recorrer.
@@ -220,6 +403,12 @@ $cursos->select(null, 'name desc', 10, 0);  // los 10 primeros, por nombre desce
 
 - Un número (o string numérico) busca por `id`. Cualquier otro string busca por `name`, así que el modelo debe tener esa propiedad.
 - Si un registro ya está en el recordset, se reemplaza y no se duplica.
+- Las propiedades pueden declarar `column` con [`Property`](Model/Property.php). `RecordSet` mapea `Property.name` ↔ `column` al:
+  insertar y actualizar datos preparados;
+  convertir filas de SQL a propiedades;
+  convertir filtros y claves de JOIN;
+  aplicar el orden;
+  ejecutar `direct Record(id)`, que usa `preparedRaw()` para capturar la fila.
 
 ## Condiciones where
 
@@ -346,6 +535,16 @@ $curso->delete();                    // elimina de la base de datos
 $curso->debug();                     // ['model' => 'Curso', 'data' => [...]]
 ```
 
+También puede capturar directamente un registro existente:
+
+```php
+$curso = new Record('Curso', 22);
+$curso->name = 'Nuevo nombre';
+$curso->save();
+```
+
+`Record(string|RecordSet $recordset, mixed $data_raw)` convierte el ID con `RecordSet::preparedRaw()`, que consulta por la propiedad `id` y vuelve a mapear las columnas SQL a propiedades.
+
 Asignar o leer una propiedad que no existe en el modelo lanza `OrmException`. Así detectas errores de nombre al momento:
 
 ```php
@@ -357,6 +556,8 @@ $curso->nombre; // OrmException: property nombre not defined for model Curso
 # Relaciones
 
 Las relaciones se declaran con `'Modelo(propiedad)'`: `propiedad` es el nombre de la propiedad en el **otro** modelo que apunta de vuelta.
+
+Los JOIN declarados con `#[Join(...)]` producen descriptores semánticos. `RecordSet::prepareJoinDescriptors()` convierte columnas de nombres de propiedad a nombres SQL, resuelve campos del modelo unido y mapea las filas de regreso. [`Join`](Model/Attributes/Join.php) define `type=LEFT`, la tabla destino, `local`, `foreign`, la relación y los campos a leer.
 
 ## ManyToOne
 
@@ -390,6 +591,8 @@ public $actor_id;
 ```
 
 Con el valor por defecto, borrar un `Actors` también borra sus `Users`.
+
+Cuando una propiedad `ManyToOne` se lee con valor `null`, `ManyToOne::applyRead(null, $record)` devuelve `null` inmediatamente y no intenta cargar el modelo destino. Ver [`ManyToOne`](Model/Properties/ManyToOne.php).
 
 ## OneToMany
 
@@ -495,9 +698,11 @@ $cursos->insert([
 
 # Notas y limitaciones
 
-1. **Motores:** SQLite es el motor validado. A la fecha de este documento, en MySQL fallan las relaciones ManyToMany al vincular, y PostgreSQL no está validado.
+1. **Motores:** SQLite es el motor validado. MySQL y PostgreSQL coinciden con el contrato público de sus builders y con constructores vacíos, pero no están validados en ejecución. Sus bind normales y rebuild no deben considerarse probados.
 2. **Sin transacciones automáticas:** `save()` puede ejecutar varias sentencias (el registro, las claves foráneas y las relaciones). Si una falla, las anteriores ya quedaron escritas.
 3. **`unique` es compuesto:** todas las propiedades con `unique` forman una sola restricción `UNIQUE(a, b)`. No es posible declarar una restricción única por propiedad.
 4. **Borrado en cascada:** `ManyToOne` usa `CASCADE` por defecto. Borrar el padre borra los hijos.
 5. **OneToMany con ids de hijos ya asociados (caso conocido, pendiente de corrección):** asignar ids de hijos que ya pertenecen al padre puede borrarlos en vez de conservarlos. Mientras tanto, crea hijos nuevos desde la asignación o usa `select()` sobre la relación. Ver [OneToMany](#onetomany).
 6. **`retrieve` debe ser idempotente:** se ejecuta en cada lectura.
+7. **Operadores e IDs reales:** no todos los operadores documentados están validados en todos los motores. La generación de IDs insertados y las rutas ManyToMany requieren pruebas reales por motor y siguen sujetas a limitaciones conocidas.
+8. **ManyToMany:** la selección usa `selectQuery` con JOIN preparado a la tabla intermedia. La vinculación, inserción y DDL pueden presentar casos pendientes; no se presenta soporte completo fuera de SQLite.

@@ -1,4 +1,5 @@
 [← Atrás](../README.md)
+[Índice del framework](../../../README.md) | [Irbis\Http](../README.md) | [Constraints](../Constraints/README.md)
 
 # Irbis\Http\Routing<!-- omit in toc -->
 
@@ -43,6 +44,8 @@ public static function pattern(string $key, string $regex);
 'all'    => '.*'               // Cualquier cosa: /path/to/file.txt
 ```
 
+`(:any)` no es un patrón registrado por `Route`. Las capturas se escriben como `{nombre}` con patrones como `int`, `string` o `all`, o mediante un patrón registrado con `Route::pattern()`. Usar `(:any)` puede producir una ruta que no coincide y acabar como 404; esto pertenece a la definición de la aplicación, no a una transformación automática del framework.
+
 **Ejemplos:**
 ```php
 use Irbis\Http\Routing\Route;
@@ -81,9 +84,9 @@ Debe responder a una ruta y, si hace falta, a un método HTTP mediante `MethodCo
 readonly array $routes;       // [Irbis\Http\Routing\Route]
 readonly array $constraints;  // [Irbis\Common\Interfaces\ConstraintInterface]
 readonly int $priority;       // mayor valor = se ejecuta primero (default 50)
-readonly string $data;        // clase de emisor para respuestas de datos
-readonly string $file;        // clase de emisor para respuestas con archivo
-readonly string $error;       // clase de emisor para errores (constraint no cumplido o ruta inexistente)
+public ?EmitterInterface $dataEmitter; // emisor asociado a respuestas de datos
+public ?EmitterInterface $fileEmitter; // emisor asociado a respuestas con archivo
+public ?EmitterInterface $errorEmitter; // emisor asociado a errores
 ```
 
 Si se definen, `__invoke` asigna el emisor a la `Response`: `file` cuando la acción devuelve un archivo, `data` en otro caso, y `error` cuando no hay ruta o no se cumple un constraint. Un error lanzado dentro de la acción (500) no usa `error`.
@@ -102,10 +105,10 @@ final public function reporte($request, $response) {
 public function __construct (
     string|array $routes,                    // Ruta(s): "/users" o ["/users", "/users/{id:int}"]
     string|array $constraints = [],          // Constraint(s): clase o instancia de ConstraintInterface
-    string $data = '',                       // clase del emisor para datos, p. ej. DownloadEmitter::class
-    string $file = '',                       // clase del emisor para archivos, p. ej. StreamEmitter::class
-    string $error = '',                      // clase del emisor para errores
-    int $priority = 50                       // Prioridad, mayor valor se ejecuta primero
+    string $dataEmitter = '',                // clase del emisor para datos
+    string $fileEmitter = '',                // clase del emisor para archivos
+    string $errorEmitter = '',               // clase del emisor para errores
+    int $priority = 100                      // Mayor valor se ejecuta al final de la cola
 );
 
 // registra un closure ejecutable

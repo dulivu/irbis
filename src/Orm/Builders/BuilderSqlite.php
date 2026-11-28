@@ -1,15 +1,16 @@
 <?php
 namespace Irbis\Orm\Builders;
 use InvalidArgumentException;
+use RuntimeException;
 use PDO;
 use Irbis\Common\Exceptions\OrmException;
 use Irbis\Orm\Backbone;
 use Irbis\Orm\Connector;
 use Irbis\Common\Interfaces\QueryInterface;
-use Irbis\Orm\Record;
 use Irbis\Orm\Model\Property;
 use Irbis\Orm\Model\Enums\PropertyType as Types;
-use Irbis\Orm\Model\Properties\{Decimal, ManyToMany, OneToMany, ManyToOne};
+use Irbis\Orm\Model\Properties\{Decimal, ManyToMany, ManyToOne};
+use Irbis\Orm\Types\Schema;
 
 
 class BuilderSqlite implements QueryInterface
@@ -32,15 +33,23 @@ class BuilderSqlite implements QueryInterface
     ];
 
     private const ID = 'INTEGER PRIMARY KEY AUTOINCREMENT';
-    private string $model = ''; // nombre del modelo actual
     private string $table = ''; // nombre de la tabla actual
     private array $joins = []; // joins actuales
     private bool $statement = false; // modo de ejecución: true = prepared statement, false = query directa
+    private ?Schema $schema = null;
 
     public function initQueries(): array
     {
         $GLOBALS['DEFAULT_QUOTE'] = '"';
         return ["PRAGMA foreign_keys = ON;"];
+    }
+
+    public function attachSchemaQuery(Schema $schema): string|array
+    {
+        return [
+            'ATTACH DATABASE ? AS '.str_quote($schema->alias),
+            [$schema->url]
+        ];
     }
 
     public function insertedIds(int $last_insert_id, int $insert_row_count): array
@@ -53,34 +62,7 @@ class BuilderSqlite implements QueryInterface
         return $ids;
     }
 
-    public function reset(): void
-    {
-        $this->model = '';
-        $this->table = '';
-        $this->joins = [];
-        $this->statement = false;
-    }
-
-    // DML: "tabla"."campo"; '*' sin comillas
-    private function quoteId(string $name): string {
-        return implode('.', array_map(
-            fn($part) => $part === '*' ? '*' : str_quote($part),
-            explode('.', $name)
-        ));
-    }
-
     /* -= DML =- */
-
-    public function selectNmQuery(Record $parent, Property $relation): string
-    {
-        $query = "SELECT \"{$relation->target_table}\".* 
-            FROM \"{$relation->target_table}\"
-            INNER JOIN \"{$relation->nm_table}\" 
-                ON \"{$relation->nm_table}\".\"{$relation->name}\" = \"{$relation->target_table}\".\"id\"
-            WHERE \"{$relation->nm_table}\".\"{$relation->target_property}\" = {$parent->id};";
-        
-        return $query;
-    }
 
     // values: lista de filas asociativas o posicionales, en el orden de fields
     public function insertQuery(
@@ -88,15 +70,16 @@ class BuilderSqlite implements QueryInterface
         array $fields, 
         array $values, 
         bool $ignore = false, 
-        bool $statement = false
+        bool $statement = false,
+        ?Schema $schema = null
     ): string|array 
     {
+        $this->table = str_camel_to_snake($table);
+        $this->schema = $schema;
+        $this->joins = [];
+        $this->statement = $statement;
         if (!$fields) throw new InvalidArgumentException("insert sin campos");
         if (!$values) throw new InvalidArgumentException("insert sin filas");
-
-        $this->model = $table;
-        $this->table = str_camel_to_snake($table);
-        $this->statement = $statement;
 
         $params = [];
         $tuples = [];
@@ -110,54 +93,55 @@ class BuilderSqlite implements QueryInterface
 
         $fields = implode(', ', array_map('str_quote', $fields));
 
-        $sql = 'INSERT '.($ignore ? 'OR IGNORE ' : '').'INTO '.str_quote($this->table)
+        $sql = 'INSERT '.($ignore ? 'OR IGNORE ' : '').'INTO '.$this->qualifiedTable($this->table)
             .' ('.$fields.') VALUES '.implode(', ', $tuples);
 
-        $this->reset();
         return $statement ? [$sql, $params] : $sql;
     }
 
     public function selectQuery(
         string $table, 
         array $joins=[], 
-        array $fields = [], 
+        array $fields = ['*'], 
         array $where = [], 
         ?array $order = null, 
         ?int $limit = null, 
         ?int $offset = null, 
-        bool $statement = false
+        bool $statement = false,
+        ?Schema $schema = null
     ): string|array
     {
-        $this->model = $table;
         $this->table = str_camel_to_snake($table);
+        $this->schema = $schema;
         $this->joins = $joins;
         $this->statement = $statement;
 
         $params = [];
-        $from = str_quote($this->table);
+        $from = $this->qualifiedTable($this->table);
 
         if (!$fields) {
-            $cols = str_dot_quote('*', $this->table);
+            $cols = $this->columnReference('*', $this->table);
         } else {
             $cols = implode(', ', 
                 array_map(
-                    fn($name) => str_dot_quote($name, $this->table),
+                    fn($name) => $this->columnReference($name, $this->table),
                     $fields
                 )
             );
         }
 
         if ($joins) {
-            $base = str_quote($this->table);
             foreach ($joins as $join) {
-                if (isset($join['fields'])) {
+                if (!empty($join['fields'])) {
                     $cols .= ", " . implode(', ', array_map(
-                        fn($field) => str_dot_quote($field, $join['table']),
+                        fn($field) => str_dot_quote(
+                            is_array($field) ? ($field['column'] ?? $field['name'] ?? '') : $field,
+                            $this->schema ? $this->schema->alias.'.'.$join['table'] : $join['table']
+                        ),
                         $join['fields']
                     ));
                 }
-
-                $from .= " " . str_replace('{{table}}', $this->table, $join['query']);
+                $from .= ' '.$this->compileJoin($join);
             }
         }
 
@@ -166,7 +150,6 @@ class BuilderSqlite implements QueryInterface
             .$this->buildOrder($order)
             .$this->buildPaging($limit, $offset);
 
-        $this->reset();
         return $statement ? [$sql, $params] : $sql;
     }
 
@@ -175,24 +158,24 @@ class BuilderSqlite implements QueryInterface
         array $set, 
         array $where = [], 
         bool $allow_without_where = false, 
-        bool $statement = false
+        bool $statement = false,
+        ?Schema $schema = null
     ): string|array
     {
-        if (!$set) throw new InvalidArgumentException("update sin valores en set");
-
-        $this->model = $table;
         $this->table = str_camel_to_snake($table);
+        $this->schema = $schema;
+        $this->joins = [];
         $this->statement = $statement;
+        if (!$set) throw new InvalidArgumentException("update sin valores en set");
 
         $params = [];
         $assign = [];
         foreach ($set as $field => $value)
             $assign[] = str_quote($field).' = '.$this->bind($value, $params);
 
-        $sql = 'UPDATE '.str_quote($this->table).' SET '.implode(', ', $assign)
+        $sql = 'UPDATE '.$this->qualifiedTable($this->table).' SET '.implode(', ', $assign)
             .$this->requireWhere($this->buildWhere($where, $params), $allow_without_where, 'update');
 
-        $this->reset();
         return $statement ? [$sql, $params] : $sql;
     }
 
@@ -200,25 +183,33 @@ class BuilderSqlite implements QueryInterface
         string $table, 
         array $where = [], 
         bool $allow_without_where = false, 
-        bool $statement = false
+        bool $statement = false,
+        ?Schema $schema = null
     ): string|array
     {
-        $this->model = $table;
         $this->table = str_camel_to_snake($table);
+        $this->schema = $schema;
+        $this->joins = [];
         $this->statement = $statement;
 
         $params = [];
-        $sql = 'DELETE FROM '.str_quote($this->table)
+        $sql = 'DELETE FROM '.$this->qualifiedTable($this->table)
             .$this->requireWhere($this->buildWhere($where, $params), $allow_without_where, 'delete');
 
-        $this->reset();
         return $statement ? [$sql, $params] : $sql;
     }
 
     /* -= DDL =- */
 
-    public function bindModel(Connector $connector, Backbone $backbone): void
+    public function bindModel(Connector $connector, Backbone $backbone, bool $rebuild = false, ?Schema $schema = null): void
     {
+        if ($schema !== null) {
+            $schema->attach($connector);
+            if ($schema->url === null || $schema->url === '') {
+                throw new OrmException("SQLite schema '{$schema->alias}' requires a URL");
+            }
+        }
+
         $properties = $backbone->getProperties();
         $props = []; $unqs = []; $n1s = []; $nms = [];
 
@@ -240,18 +231,24 @@ class BuilderSqlite implements QueryInterface
         }
 
         foreach ($n1s as $n1) {
-            if (!$this->tableExists($connector, $n1->target)) {
+            if (!$this->tableExists($connector, $n1->target, $schema)) {
                 throw new OrmException("model {$n1->target} still not binded");
             }
         }
 
         $model = $backbone->name;
         $table = str_camel_to_snake($model);
+        $qualifiedTable = $schema
+            ? str_dot_quote($table, $schema->alias)
+            : str_quote($table);
         $parts = array_map(fn($col) => $this->columnDefinition($col), $props);
 
         if ($unqs) {
-            $unqs = array_map(fn($col) => str_quote($col->name), $unqs);
-            $parts[] = 'UNIQUE('.implode(', ', $unqs).')';
+            $uniqueColumns = array_map(
+                fn(Property $col) => str_quote($col->column ?: $col->name),
+                $unqs
+            );
+            $parts[] = 'UNIQUE('.implode(', ', $uniqueColumns).')';
         }
 
         if ($n1s) {
@@ -260,22 +257,287 @@ class BuilderSqlite implements QueryInterface
         }
 
         $content = implode(', ', $parts);
-        $query = "CREATE TABLE IF NOT EXISTS ".str_quote($table)." ($content);";
-        $connector->exec($query);
+        $tableExists = $this->tableExists($connector, $table, $schema);
 
-        foreach ($nms as $nm) {
-            $origin_exists = $this->tableExists($connector, $nm->target_table);
-            if ($origin_exists) {
-                $query = $this->bindNm($table, $nm);
-                $connector->exec($query);
+        if (!$rebuild) {
+            if ($tableExists) {
+                throw new OrmException("Table '".str_camel_to_snake($model)."' already exists; use bind --rebuild to migrate it");
+            }
+            $this->withSqliteTransaction($connector, function () use ($connector, $table, $qualifiedTable, $content, $nms, $schema) {
+                $connector->exec("CREATE TABLE {$qualifiedTable} ($content);");
+                foreach ($nms as $nm) {
+                    if ($this->tableExists($connector, $nm->target_table, $schema)) {
+                        $connector->exec($this->bindNm($table, $nm, $schema));
+                    }
+                }
+            });
+            return;
+        }
+
+        if (!$tableExists) {
+            throw new OrmException("Cannot rebuild table '".str_camel_to_snake($model)."': the table does not exist");
+        }
+
+        $this->rebuildTable($connector, $backbone, $table, $props, $unqs, $n1s, $nms, $content, $schema);
+    }
+
+    private function rebuildTable(
+        Connector $connector,
+        Backbone $backbone,
+        string $table,
+        array $props,
+        array $unqs,
+        array $n1s,
+        array $nms,
+        string $content,
+        ?Schema $schema
+    ): void {
+        $foreignKeys = (int) $connector->query('PRAGMA foreign_keys')->fetchColumn();
+        if ($connector->inTransaction()) {
+            throw new RuntimeException('SQLite rebuild cannot start while an active transaction is open');
+        }
+        $connector->exec('PRAGMA foreign_keys = OFF');
+
+        $snapshot = '__irbis_snapshot_'.$table;
+        $qTable = $schema
+            ? str_dot_quote($table, $schema->alias)
+            : str_quote($table);
+        $qSnapshot = str_quote($snapshot);
+
+        try {
+            // Elimina cualquier snapshot residual de una ejecución anterior.
+            $connector->exec("DROP TABLE IF EXISTS {$qSnapshot}");
+            $connector->beginTransaction();
+            $connector->exec("CREATE TEMP TABLE {$qSnapshot} AS SELECT * FROM {$qTable}");
+
+            // Validar desde el snapshot mantiene una lectura coherente con los datos
+            // que se van a copiar y evita observar cambios entre prevalidación y DDL.
+            $oldInfo = $this->tableColumns($connector, $snapshot, null);
+            $oldNames = array_keys($oldInfo);
+            $desiredNames = [];
+            foreach ($props as $prop) {
+                $desiredNames[$prop->column ?: $prop->name] = $prop;
+            }
+
+            $rowCount = (int) $connector->query(
+                'SELECT COUNT(*) FROM '.str_quote($snapshot)
+            )->fetchColumn();
+
+            foreach ($desiredNames as $name => $prop) {
+                if (!isset($oldInfo[$name]) && $prop->required && $rowCount > 0) {
+                    throw new RuntimeException(
+                        "Cannot rebuild '{$table}': required new column '{$name}' has existing rows"
+                    );
+                }
+            }
+
+            $this->validateExistingConstraints(
+                $connector,
+                $snapshot,
+                $oldNames,
+                $desiredNames,
+                $unqs,
+                $n1s,
+                $rowCount,
+                $schema
+            );
+
+            $connector->exec("DROP TABLE {$qTable}");
+            $connector->exec("CREATE TABLE {$qTable} ({$content})");
+
+            $common = array_values(array_filter(
+                array_keys($desiredNames),
+                fn(string $name) => isset($oldInfo[$name])
+            ));
+            if ($common) {
+                $quotedCommon = implode(', ', array_map('str_quote', $common));
+                $connector->exec(
+                    "INSERT INTO {$qTable} ({$quotedCommon}) "
+                    ."SELECT {$quotedCommon} FROM {$qSnapshot}"
+                );
+            }
+
+            foreach ($nms as $nm) {
+                if ($this->tableExists($connector, $nm->target_table, $schema)) {
+                    $connector->exec($this->bindNm($table, $nm, $schema));
+                }
+            }
+
+            // El snapshot ya no se necesita antes de cerrar la transacción.
+            $connector->exec("DROP TABLE {$qSnapshot}");
+
+            $foreignCheck = $schema
+                ? 'PRAGMA '.str_quote($schema->alias).'.foreign_key_check'
+                : 'PRAGMA foreign_key_check';
+            $violations = $connector->query($foreignCheck)->fetchAll(PDO::FETCH_ASSOC);
+            if ($violations) {
+                $first = $violations[0];
+                throw new RuntimeException(
+                    "Foreign key violation after rebuild: table '{$first['table']}', rowid {$first['rowid']}, "
+                    ."foreign key '{$first['fkid']}'"
+                );
+            }
+
+            $connector->commit();
+        } catch (\Throwable $e) {
+            try {
+                if ($connector->inTransaction()) {
+                    $connector->rollBack();
+                }
+            } finally {
+                try {
+                    $connector->exec("DROP TABLE IF EXISTS {$qSnapshot}");
+                } finally {
+                    $connector->exec('PRAGMA foreign_keys = '.($foreignKeys ? 'ON' : 'OFF'));
+                }
+            }
+            throw $e;
+        }
+
+        $connector->exec('PRAGMA foreign_keys = '.($foreignKeys ? 'ON' : 'OFF'));
+    }
+
+    private function validateExistingConstraints(
+        Connector $connector,
+        string $table,
+        array $oldNames,
+        array $desiredNames,
+        array $unqs,
+        array $n1s,
+        int $rowCount,
+        ?Schema $schema = null
+    ): void {
+        if ($rowCount === 0) return;
+
+        foreach ($desiredNames as $name => $prop) {
+            if (!in_array($name, $oldNames, true)) continue;
+
+            if ($prop->required) {
+                $count = (int) $connector->query(
+                    'SELECT COUNT(*) FROM '.str_quote($table).' WHERE '.str_quote($name).' IS NULL'
+                )->fetchColumn();
+                if ($count > 0) {
+                    throw new RuntimeException(
+                        "Cannot rebuild '{$table}': existing NULL values in required column '{$name}'"
+                    );
+                }
+            }
+
+            $values = $connector->query(
+                'SELECT '.str_quote($name).' AS value FROM '.str_quote($table).' '
+                .'WHERE '.str_quote($name).' IS NOT NULL'
+            )->fetchAll(PDO::FETCH_COLUMN);
+            foreach ($values as $value) {
+                if (!$this->sqliteValueCompatible($this->sqlType($prop), $value)) {
+                    throw new RuntimeException(
+                        "Cannot rebuild '{$table}': incompatible existing type in column '{$name}' "
+                        ."for declared SQLite type '".$this->sqlType($prop)."'"
+                    );
+                }
+            }
+        }
+
+        $uniqueCommon = array_values(array_filter(
+            array_map(fn(Property $prop) => $prop->column ?: $prop->name, $unqs),
+            fn(string $name) => in_array($name, $oldNames, true)
+        ));
+        if (count($uniqueCommon) === count($unqs) && $uniqueCommon) {
+            $fields = implode(', ', array_map('str_quote', $uniqueCommon));
+            $notNull = implode(' AND ', array_map(
+                fn(string $name) => str_quote($name).' IS NOT NULL',
+                $uniqueCommon
+            ));
+            $duplicate = $connector->query(
+                'SELECT 1 FROM '.str_quote($table).' '
+                .'WHERE '.$notNull.' GROUP BY '.$fields.' HAVING COUNT(*) > 1 LIMIT 1'
+            )->fetchColumn();
+            if ($duplicate !== false) {
+                throw new RuntimeException(
+                    "Cannot rebuild '{$table}': existing rows violate UNIQUE(".implode(', ', $uniqueCommon).")"
+                );
+            }
+        }
+
+        foreach ($n1s as $n1) {
+            $name = $n1->column ?: $n1->name;
+            if (!in_array($name, $oldNames, true)) continue;
+            $target = str_camel_to_snake($n1->target);
+            $qualifiedTarget = $schema
+                ? str_dot_quote($target, $schema->alias)
+                : str_quote($target);
+            $orphan = $connector->query(
+                'SELECT '.str_quote($name).' FROM '.str_quote($table)
+                .' WHERE '.str_quote($name).' IS NOT NULL '
+                .'AND '.str_quote($name).' NOT IN (SELECT "id" FROM '.$qualifiedTarget.') LIMIT 1'
+            )->fetchColumn();
+            if ($orphan !== false) {
+                throw new RuntimeException(
+                    "Cannot rebuild '{$table}': orphan foreign key value '{$orphan}' in column '{$name}'"
+                );
             }
         }
     }
 
-    private function tableExists(Connector $connector, string $table): bool
+    private function sqliteValueCompatible(string $declaredType, mixed $value): bool
+    {
+        if ($value === null) return true;
+        $type = strtoupper(trim(preg_replace('/\(.*\)$/', '', $declaredType)));
+
+        if (str_starts_with($type, 'INTEGER') || str_starts_with($type, 'BOOLEAN')) {
+            return is_int($value) || (is_string($value) && preg_match('/^[+-]?\d+$/', $value));
+        }
+        if (str_starts_with($type, 'REAL') || str_starts_with($type, 'NUMERIC')) {
+            return is_int($value) || is_float($value)
+                || (is_string($value) && is_numeric($value));
+        }
+        if (str_starts_with($type, 'BLOB')) {
+            return true;
+        }
+        // SQLite TEXT-affinity columns accept scalar text representations; reject binary blobs.
+        return is_string($value) || is_int($value) || is_float($value);
+    }
+
+    private function tableColumns(Connector $connector, string $table, ?Schema $schema = null): array
+    {
+        $safeTable = str_replace('"', '""', $table);
+        $pragma = $schema
+            ? 'PRAGMA '.str_quote($schema->alias).'.table_info('.str_quote($safeTable).')'
+            : 'PRAGMA table_info('.str_quote($safeTable).')';
+        $rows = $connector->query($pragma)->fetchAll(PDO::FETCH_ASSOC);
+        $columns = [];
+        foreach ($rows as $row) {
+            $columns[$row['name']] = $row;
+        }
+        return $columns;
+    }
+
+    private function withSqliteTransaction(Connector $connector, callable $operation): void
+    {
+        if ($connector->inTransaction()) {
+            $savepoint = 'irbis_bind_'.bin2hex(random_bytes(6));
+            $connector->withSavepoint($savepoint, $operation);
+            return;
+        }
+
+        $connector->beginTransaction();
+        try {
+            $operation();
+            $connector->commit();
+        } catch (\Throwable $e) {
+            if ($connector->inTransaction()) {
+                $connector->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    private function tableExists(Connector $connector, string $table, ?Schema $schema = null): bool
     {
         $table = str_camel_to_snake($table);
-        $query = "SELECT name FROM sqlite_master WHERE type='table' AND name=:table";
+        $master = $schema
+            ? str_quote($schema->alias).'.sqlite_master'
+            : 'sqlite_master';
+        $query = "SELECT name FROM {$master} WHERE type='table' AND name=:table";
         $stmt = $connector->prepare($query);
         $stmt->execute([':table' => $table]);
         return (bool) $stmt->fetchColumn();
@@ -315,7 +577,7 @@ class BuilderSqlite implements QueryInterface
 
     private function foreignKeyFragment(string $table, Property $column): string
     {
-        $name = $column->name;
+        $name = $column->column ?: $column->name;
         $target = str_camel_to_snake($column->target ?? '');
         $on_delete = $column->ondelete;
         $on_update = $column->onupdate;
@@ -334,10 +596,13 @@ class BuilderSqlite implements QueryInterface
         return $action;
     }
 
-    private function bindNm(string $origin, ManyToMany $relation): string {
+    private function bindNm(string $origin, ManyToMany $relation, ?Schema $schema = null): string {
         $nm1 = str_quote($relation->nm1);
         $nm2 = str_quote($relation->nm2);
         $nm = str_quote($relation->nm_table);
+        $qualifiedNm = $schema
+            ? str_dot_quote($relation->nm_table, $schema->alias)
+            : $nm;
         $tables = ($relation->nm1 == $relation->name) ?
             [$relation->target_table, $origin]: 
             [$origin, $relation->target_table];
@@ -347,14 +612,14 @@ class BuilderSqlite implements QueryInterface
         $parts[] = "$nm2 INTEGER NOT NULL";
         $parts[] = "PRIMARY KEY ($nm1, $nm2)";
         $parts[] = "CONSTRAINT fk_{$relation->nm_table}_{$relation->nm1} "
-            ."FOREIGN KEY ($nm1) REFERENCES \"{$tables[0]}\" (\"id\") "
+            ."FOREIGN KEY ($nm1) REFERENCES ".str_quote($tables[0]).' ("id") '
             ."ON DELETE CASCADE ON UPDATE CASCADE";
         $parts[] = "CONSTRAINT fk_{$relation->nm_table}_{$relation->nm2} "
-            ."FOREIGN KEY ($nm2) REFERENCES \"{$tables[1]}\" (\"id\") "
+            ."FOREIGN KEY ($nm2) REFERENCES ".str_quote($tables[1]).' ("id") '
             ."ON DELETE CASCADE ON UPDATE CASCADE";
 
         $content = implode(', ', $parts);
-        return "CREATE TABLE IF NOT EXISTS $nm ($content);";
+        return "CREATE TABLE IF NOT EXISTS $qualifiedNm ($content);";
     }
 
     /* -= construcción =- */
@@ -377,9 +642,34 @@ class BuilderSqlite implements QueryInterface
             $dir = strtoupper($tokens[1] ?? 'ASC');
             if (!in_array($dir, ['ASC', 'DESC'], true))
                 throw new InvalidArgumentException("Dirección inválida en orderby: '{$dir}'");
-            $parts[] = str_dot_quote($tokens[0], $this->table).' '.$dir;
+            $parts[] = $this->columnReference($tokens[0], $this->table).' '.$dir;
         }
         return ' ORDER BY '.implode(', ', $parts);
+    }
+
+    private function qualifiedTable(string $table): string
+    {
+        $table = str_camel_to_snake($table);
+        return $this->schema
+            ? str_dot_quote($table, $this->schema->alias)
+            : str_quote($table);
+    }
+
+    private function columnReference(string $field, string $table): string
+    {
+        if ($field === '*') {
+            return '*';
+        }
+        if (str_contains($field, '.')) {
+            $parts = explode('.', $field);
+            if ($this->schema && count($parts) === 2) {
+                array_unshift($parts, $this->schema->alias);
+            }
+            return implode('.', array_map('str_quote', $parts));
+        }
+
+        $prefix = $this->schema ? $this->schema->alias.'.'.$table : $table;
+        return str_dot_quote($field, $prefix);
     }
 
     // SQLite exige LIMIT para usar OFFSET; -1 significa sin límite
@@ -389,6 +679,23 @@ class BuilderSqlite implements QueryInterface
         if ($limit === null && $offset === null) return '';
         $sql = ' LIMIT '.($limit ?? -1);
         return $offset === null ? $sql : $sql.' OFFSET '.$offset;
+    }
+
+    private function compileJoin(array $join): string
+    {
+        $type = in_array(strtoupper($join['type'] ?? ''), ['INNER', 'LEFT'], true)
+            ? strtoupper($join['type'])
+            : 'LEFT';
+        $table = $this->qualifiedTable($join['table']);
+        $localTable = $join['local']['table'] === '{{base}}'
+            ? $this->table
+            : $join['local']['table'];
+        $foreignTable = $join['foreign']['table'] === '{{base}}'
+            ? $this->table
+            : $join['foreign']['table'];
+        $left = $this->columnReference($join['local']['column'], $localTable);
+        $right = $this->columnReference($join['foreign']['column'], $foreignTable);
+        return "{$type} JOIN {$table} ON {$left} = {$right}";
     }
 
     private function buildWhere(array $where, array &$params): string {
@@ -430,11 +737,15 @@ class BuilderSqlite implements QueryInterface
         // Determina la tabla a la que pertenece el campo, considerando los joins
         $table = $this->table;
         foreach ($this->joins as $join) {
-            if (in_array($field, $join['fields'] ?? []))
-                $table = $join['table'];
+            foreach ($join['fields'] ?? [] as $joinField) {
+                $fieldName = is_array($joinField) ? ($joinField['name'] ?? null) : $joinField;
+                $fieldColumn = is_array($joinField) ? ($joinField['column'] ?? $fieldName) : $joinField;
+                if ($field === $fieldName || $field === $fieldColumn)
+                    $table = $join['table'];
+            }
         }
 
-        $col = str_dot_quote($field, $table);
+        $col = $this->columnReference($field, $table);
         $op = strtolower(trim($op)) ?: '=';
 
         // null no se compara con "= NULL", se traduce a IS NULL
